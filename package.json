@@ -1,0 +1,19 @@
+{
+  "name": "mdynote",
+  "private": true,
+  "version": "0.0.0",
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace @mdynote/desktop",
+    "build": "npm run build --workspace @mdynote/desktop",
+    "test": "npm run test --workspace @mdynote/desktop",
+    "typecheck": "npm run typecheck --workspace @mdynote/desktop",
+    "tauri:dev": "npm run tauri:dev --workspace @mdynote/desktop",
+    "tauri:build": "npm run tauri:build --workspace @mdynote/desktop"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
+  }
+}

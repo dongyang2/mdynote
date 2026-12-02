@@ -1,0 +1,45 @@
+[package]
+name = "mdynote"
+version = "0.2.1"
+description = "mdynote markdown editor"
+authors = ["you"]
+license = ""
+repository = ""
+edition = "2024"
+rust-version = "1.90"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+name = "mdynote_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.7.6", features = [] }
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+tauri = { version = "2.12.7", features = ["protocol-asset"] }
+tauri-plugin-log = "2"
+tauri-plugin-clipboard-manager = "2"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
+trash = "5"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+sha2 = "0.10"
+
+# 发布包瘦身：exe 12MB -> 约 8MB。strip 去掉符号，lto + codegen-units=1 减少冗余代码，
+# opt-level="s" 优化体积，panic="abort" 省掉 unwind 表。
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
+
+# debug 构建只要行号表。默认的全量调试信息会让 target/debug 膨胀到十几 GB
+# （每个构建残留 800MB 的 staticlib + pdb）。
+[profile.dev]
+debug = 1

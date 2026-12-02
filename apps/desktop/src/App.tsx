@@ -1,0 +1,3357 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import type { CSSProperties } from 'react'
+import { Button, ConfigProvider, Dropdown, Image as AntImage, Input, Menu, Modal, message } from 'antd'
+import zhCN from 'antd/locale/zh_CN'
+import { EditorContent, useEditor } from '@tiptap/react'
+import type { Editor } from '@tiptap/core'
+import {
+  BlockOutlined,
+  BorderOutlined,
+  CloseOutlined,
+  EyeInvisibleOutlined,
+  EyeOutlined,
+  FileTextOutlined,
+  MinusOutlined,
+  SettingOutlined,
+} from '@ant-design/icons'
+import appIcon from './assets/app-icon.png'
+import { createExtensions } from './editor/extensions'
+import { Toolbar } from './editor/Toolbar'
+import { clearEditorContent, loadMarkdownContent } from './editor/content'
+import { TableOverlay } from './editor/TableOverlay'
+import {
+  readEditorState,
+  type EditorStateSnapshot,
+  type HeadingInfo,
+} from './editor/editorState'
+import {
+  applyHighlightColor,
+  applyTextColor as applyEditorTextColor,
+  clearFormatting as clearEditorFormatting,
+} from './editor/formatting'
+import { Sidebar } from './shell/Sidebar'
+import { FindBar } from './shell/FindBar'
+import { GlobalSearchModal } from './shell/GlobalSearchModal'
+import { Outline } from './shell/Outline'
+import { StatusBar } from './shell/StatusBar'
+import { SettingsModal } from './shell/SettingsModal'
+import { useResizableWidth } from './shell/useResizableWidth'
+import {
+  buildTree,
+  MOCK_ITEMS,
+  type TreeSortKey,
+  type TreeSortOrder,
+  type WorkspaceItem,
+} from './core/mockWorkspace'
+import {
+  shouldShowBootSplash,
+  WELCOME_ITEM,
+  WELCOME_PATH,
+} from './core/welcome'
+import { titleToFilename } from './core/title'
+import { joinFrontmatter, splitFrontmatter } from './core/frontmatter'
+import {
+  ancestorFolders,
+  hasPathConflict,
+  nextNotePath,
+  parentFolderOf as parentFolder,
+} from './core/treeMove'
+import {
+  createNoteFile,
+  createNoteFolder,
+  createNotebook,
+  deleteNotebookEntry,
+  exitApp,
+  isTauriRuntime,
+  moveNotebookEntry,
+  openNotebook as openNotebookFolder,
+  pickFolder,
+  readNote,
+  readNoteModified,
+  renameNotebookEntry,
+  revealNotebookPath,
+  scanNotebook,
+  writeNote,
+  type MovedNoteLink,
+  type NotebookData,
+} from './core/notebook'
+import {
+  entryToItem,
+  instantString,
+  notebookItems,
+  notebookItemsWithMeta,
+} from './core/notebookMapping'
+import {
+  copyNotebookImage,
+  fileToDataUrl,
+  imageNameFromSrc,
+  pickImageFileInBrowser,
+  pickNotebookImage,
+  renameNotebookImage,
+  replaceImageLinkInMarkdown,
+  resolveNotebookImage,
+  saveNotebookImage,
+  updateImageReferences,
+} from './core/images'
+import {
+  emptyUiState,
+  loadNotebookUiState,
+  saveNotebookUiState,
+  type NotebookUiState,
+} from './core/uiState'
+import { emptyMeta, loadNotebookMeta, saveNotebookMeta, type NotebookMeta } from './core/meta'
+import {
+  buildMarkdownFile,
+  externalTitleFor,
+  isExternalMarkdownPath,
+  loadExternalTabsSession,
+  openMarkdownFile,
+  prepareMarkdownFile,
+  readMarkdownFile,
+  resolveExternalImage,
+  saveExternalTabsSession,
+  writeMarkdownFile,
+  type PreparedMarkdownFile,
+} from './core/externalFile'
+import { filterTreeItems } from './core/treeVisibility'
+import { renderedPlainText } from './core/search'
+import { findInDocument, selectFindMatch } from './editor/find'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
+import {
+  loadNotebookSettings,
+  loadSettings,
+  normalizeSettings,
+  saveNotebookSettings,
+  saveSettings,
+  type AppSettings,
+} from './core/settings'
+import {
+  SHORTCUT_DEFINITIONS,
+  shortcutsEqual,
+  type ShortcutAction,
+} from './core/shortcuts'
+
+const NOTEBOOK_ROOT_KEY = 'mdynote.notebookRoot'
+const LEGACY_NOTEBOOK_ROOT_KEY = 'mnote.notebookRoot'
+/** ?welcome=1 强制预览欢迎页，跳过自动恢复上次笔记区。 */
+const FORCE_WELCOME = new URLSearchParams(window.location.search).get('welcome') === '1'
+
+/** 客户端首次启动（还没选笔记区）展示欢迎页；纯 Web 原型仍用 mock 演示数据。 */
+const START_IN_WELCOME = isTauriRuntime() || FORCE_WELCOME
+const INITIAL_ITEMS: WorkspaceItem[] = START_IN_WELCOME ? [WELCOME_ITEM] : MOCK_ITEMS
+const INITIAL_PATH = START_IN_WELCOME ? WELCOME_PATH : '随笔/第一篇.md'
+
+function readSavedNotebookRoot(): string {
+  try {
+    return (
+      localStorage.getItem(NOTEBOOK_ROOT_KEY) ??
+      localStorage.getItem(LEGACY_NOTEBOOK_ROOT_KEY) ??
+      ''
+    )
+  } catch {
+    return ''
+  }
+}
+
+const initialNotes: Record<string, string> = Object.fromEntries(
+  INITIAL_ITEMS.filter((item) => item.kind === 'note').map((item) => [item.path, item.body ?? '']),
+)
+
+function isPlainTextPath(path: string): boolean {
+  return path.toLowerCase().endsWith('.txt')
+}
+
+function searchTextFor(path: string, body: string): string {
+  if (path.toLowerCase().endsWith('.txt')) {
+    return body.replace(/\s+/g, ' ').trim()
+  }
+  try {
+    return renderedPlainText(body)
+  } catch {
+    return body
+  }
+}
+
+function editorImageSources(editor: Editor): string[] {
+  const sources: string[] = []
+  editor.state.doc.descendants((node) => {
+    if (node.type.name === 'image' && typeof node.attrs.src === 'string') {
+      sources.push(node.attrs.src)
+    }
+  })
+  return sources
+}
+
+interface TreeMoveRecord {
+  from: string
+  to: string
+}
+
+function uniqueChildPath(items: WorkspaceItem[], parent: string, name: string): string {
+  const base = parent ? `${parent}/${name}` : name
+  if (!items.some((item) => item.path === base)) return base
+  const stem = name.replace(/\.[^.]+$/, '')
+  const ext = name.slice(stem.length)
+  for (let index = 2; index < 1000; index += 1) {
+    const candidate = parent ? `${parent}/${stem} ${index}${ext}` : `${stem} ${index}${ext}`
+    if (!items.some((item) => item.path === candidate)) return candidate
+  }
+  return `${base}.${Date.now()}`
+}
+
+function WindowControls() {
+  const [maximized, setMaximized] = useState(false)
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    const win = (() => {
+      try {
+        return getCurrentWindow()
+      } catch {
+        return null
+      }
+    })()
+    if (!win) return
+    const sync = () => {
+      void win
+        .isMaximized()
+        .then((value) => {
+          if (!disposed) setMaximized(value)
+        })
+        .catch(() => undefined)
+    }
+    sync()
+    void win
+      .onResized(sync)
+      .then((stop) => {
+        if (disposed) stop()
+        else unlisten = stop
+      })
+      .catch(() => undefined)
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [])
+
+  if (!isTauriRuntime()) return null
+
+  return (
+    <div className="window-controls">
+      <button
+        type="button"
+        className="window-control"
+        title="最小化"
+        aria-label="最小化"
+        onClick={() => void getCurrentWindow().minimize()}
+      >
+        <MinusOutlined />
+      </button>
+      <button
+        type="button"
+        className="window-control"
+        title={maximized ? '还原' : '最大化'}
+        aria-label={maximized ? '还原' : '最大化'}
+        onClick={() => void getCurrentWindow().toggleMaximize()}
+      >
+        {maximized ? <BlockOutlined /> : <BorderOutlined />}
+      </button>
+      <button
+        type="button"
+        className="window-control close"
+        title="关闭"
+        aria-label="关闭"
+        onClick={() => void getCurrentWindow().close()}
+      >
+        <CloseOutlined />
+      </button>
+    </div>
+  )
+}
+
+function BootSplash() {
+  return (
+    <div className="boot-splash" role="status" aria-live="polite">
+      <div className="boot-splash-spinner" aria-hidden="true" />
+      <div className="boot-splash-brand">mdynote</div>
+      <div className="boot-splash-hint">正在打开笔记区…</div>
+    </div>
+  )
+}
+
+export default function App() {
+  const [items, setItems] = useState<WorkspaceItem[]>(INITIAL_ITEMS)
+  const [openPaths, setOpenPaths] = useState<string[]>([INITIAL_PATH])
+  const [draggedTab, setDraggedTab] = useState<string | null>(null)
+  const pointerDragRef = useRef<{
+    path: string
+    startX: number
+    startY: number
+    active: boolean
+  } | null>(null)
+  const suppressTabClickRef = useRef(false)
+  const [dropTarget, setDropTarget] = useState<{
+    path: string
+    side: 'before' | 'after'
+  } | null>(null)
+  const [activePath, setActivePath] = useState(INITIAL_PATH)
+  // 有上次笔记区时先盖启动页，等恢复完成再露出界面，避免欢迎页闪一下。
+  const [booting, setBooting] = useState(() =>
+    shouldShowBootSplash({
+      isTauri: isTauriRuntime(),
+      forceWelcome: FORCE_WELCOME,
+      savedRoot: readSavedNotebookRoot(),
+    }),
+  )
+  const [preview, setPreview] = useState('')
+  const [cursorState, setCursorState] = useState<EditorStateSnapshot | null>(null)
+  // 大纲标题和它所属的笔记路径绑定，切换标签时先传空标题，避免用上一篇的标题
+  // 初始化/覆盖当前笔记的大纲折叠记录。
+  const [outlineHeadings, setOutlineHeadings] = useState<{
+    path: string
+    headings: HeadingInfo[]
+  }>({ path: '', headings: [] })
+  const [showPreview, setShowPreview] = useState(
+    () => new URLSearchParams(window.location.search).get('preview') === '1',
+  )
+  const showPreviewRef = useRef(showPreview)
+  showPreviewRef.current = showPreview
+
+  const [settings, setSettings] = useState<AppSettings>(() => {
+    const loaded = loadSettings()
+    const params = new URLSearchParams(window.location.search)
+    const patch: Partial<AppSettings> = {}
+    if (params.get('header') === '0') patch.showAppHeader = false
+    if (params.get('tabmode') === 'single') patch.tabMode = 'single'
+    return normalizeSettings({ ...loaded, ...patch })
+  })
+  const settingsRef = useRef(settings)
+  settingsRef.current = settings
+  const settingsParam = new URLSearchParams(window.location.search).get('settings')
+  const [settingsOpen, setSettingsOpen] = useState(() => settingsParam !== null)
+  const [sortKey, setSortKey] = useState<TreeSortKey>('created')
+  const [sortOrder, setSortOrder] = useState<TreeSortOrder>('desc')
+  const [outlineVisible, setOutlineVisible] = useState(true)
+  const [outlineArmed, setOutlineArmed] = useState(false)
+  const [findOpen, setFindOpen] = useState(
+    () => new URLSearchParams(window.location.search).get('find') === '1',
+  )
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(
+    () => new URLSearchParams(window.location.search).get('search') === '1',
+  )
+  const [notebookRoot, setNotebookRoot] = useState('')
+  const [notebookName, setNotebookName] = useState('')
+  const externalSessionAtStartRef = useRef(loadExternalTabsSession())
+  const [externalTabPaths, setExternalTabPaths] = useState<string[]>(
+    externalSessionAtStartRef.current.paths,
+  )
+  const externalSessionReadyRef = useRef(
+    externalSessionAtStartRef.current.paths.length === 0,
+  )
+  const [newNotebookOpen, setNewNotebookOpen] = useState(false)
+  const [newNotebookName, setNewNotebookName] = useState('')
+  const [renameRequest, setRenameRequest] = useState<{
+    path: string
+    nonce: number
+  } | null>(null)
+  const renameNonceRef = useRef(0)
+  const [moveHistory, setMoveHistory] = useState<TreeMoveRecord[]>([])
+  const moveHistoryRef = useRef<TreeMoveRecord[]>([])
+  const [notebookBusy, setNotebookBusy] = useState(false)
+  const [imageMenu, setImageMenu] = useState<{
+    x: number
+    y: number
+    src: string
+    pos: number
+  } | null>(null)
+  const [imageRename, setImageRename] = useState<{
+    src: string
+    draft: string
+    ext: string
+  } | null>(null)
+  const [imageRenameBusy, setImageRenameBusy] = useState(false)
+  const [imagePreview, setImagePreview] = useState<string | null>(null)
+  const [treeExpandedKeys, setTreeExpandedKeys] = useState<string[]>(() =>
+    INITIAL_ITEMS.filter((item) => item.kind === 'folder').map((item) => item.path),
+  )
+  const [outlineCollapsed, setOutlineCollapsed] = useState<Record<string, string[]>>({})
+  // 大纲折叠只改内存；ui-state 在切标签/关客户端时统一保存。
+  const outlineCollapsedRef = useRef(outlineCollapsed)
+  outlineCollapsedRef.current = outlineCollapsed
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const plainTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const plainTextRef = useRef('')
+  const [plainText, setPlainText] = useState('')
+  const [plainSelection, setPlainSelection] = useState(0)
+  const userInteractedRef = useRef(false)
+  const frontmatterRef = useRef<Record<string, Record<string, unknown>>>({})
+  const notebookLoadTokenRef = useRef(0)
+  const deletingPathRef = useRef('')
+  const movingPathRef = useRef('')
+  moveHistoryRef.current = moveHistory
+  const cursorByPathRef = useRef<Record<string, number>>({})
+  const scrollByPathRef = useRef<Record<string, number>>({})
+  const [scrollTick, setScrollTick] = useState(0)
+  const searchTextRef = useRef<Record<string, string>>({})
+  const metaRef = useRef<NotebookMeta>(emptyMeta())
+  const uiStateReadyRef = useRef(false)
+  /** 关窗时用最新快照保存，避免用到旧闭包。 */
+  const uiSnapshotRef = useRef<() => NotebookUiState>(() => emptyUiState())
+
+  const sidebarResize = useResizableWidth({
+    initial: 239,
+    min: 64,
+    max: 420,
+    direction: 'right',
+  })
+  const outlineResize = useResizableWidth({
+    initial: 173,
+    min: 64,
+    max: 460,
+    direction: 'left',
+  })
+
+  useEffect(() => {
+    const markInteracted = () => {
+      userInteractedRef.current = true
+    }
+    window.addEventListener('pointerdown', markInteracted, true)
+    window.addEventListener('keydown', markInteracted, true)
+    return () => {
+      window.removeEventListener('pointerdown', markInteracted, true)
+      window.removeEventListener('keydown', markInteracted, true)
+    }
+  }, [])
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const narrow = params.get('narrow')
+    if (narrow === '1') {
+      sidebarResize.setWidth(120)
+      outlineResize.setWidth(100)
+    } else if (narrow === '2') {
+      sidebarResize.setWidth(64)
+      outlineResize.setWidth(64)
+    }
+  }, [outlineResize.setWidth, sidebarResize.setWidth])
+
+  const activeRef = useRef(INITIAL_PATH)
+  const notesRef = useRef<Record<string, string>>(initialNotes)
+  const notebookRootRef = useRef('')
+  const itemsRef = useRef<WorkspaceItem[]>(INITIAL_ITEMS)
+  /** 正文有未序列化/未写盘的改动。按键路径上只置位，不做全量 Markdown 序列化。 */
+  const dirtyRef = useRef(false)
+  /** TXT 编辑器的脏标记（textarea 没有 ProseMirror 事务）。 */
+  const plainDirtyRef = useRef(false)
+  /** meta.yaml 有只更新了内存、还没落盘的改动。 */
+  const metaDirtyRef = useRef(false)
+  /** 每篇笔记最后一次已知的磁盘 mtime，用来发现外部修改（Syncthing 等）。 */
+  const fileMtimeRef = useRef<Record<string, number>>({})
+  /** 正在等待用户处理的保存冲突（同一时间只处理一个）。 */
+  const conflictPathRef = useRef('')
+  const [saveConflict, setSaveConflict] = useState<{
+    path: string
+    body: string
+    diskMtime: number
+  } | null>(null)
+  /** meta.yaml 的低频自动保存间隔：3 小时（远端 Syncthing 不用等手动保存）。 */
+  const META_AUTOSAVE_INTERVAL = 3 * 60 * 60 * 1000
+  const autosaveTimerRef = useRef<number | null>(null)
+  const saveCurrentRef = useRef<(silent?: boolean) => Promise<void>>(async () => {})
+  const previewFrameRef = useRef(0)
+  const editorRef = useRef<Editor | null>(null)
+  const imageHandlerRef = useRef<(files: File[], position?: number) => Promise<void>>(
+    async () => {},
+  )
+  const resolveImageSrcRef = useRef<(src: string) => string>((src) => src)
+  const imageContextMenuRef = useRef<
+    (payload: { src: string; pos: number; event: MouseEvent }) => void
+  >(() => {})
+  const imageDoubleClickRef = useRef<
+    (payload: { src: string; pos: number; event: MouseEvent }) => void
+  >(() => {})
+  const imageRefsSignatureRef = useRef<Record<string, string>>({})
+  const externalPreparedRef = useRef<Record<string, PreparedMarkdownFile>>({})
+  const externalTitleRef = useRef<Record<string, string>>({})
+  const externalTabPathsRef = useRef<string[]>(externalTabPaths)
+  externalTabPathsRef.current = externalTabPaths
+  notebookRootRef.current = notebookRoot
+  resolveImageSrcRef.current = (src) =>
+    isExternalMarkdownPath(activeRef.current)
+      ? resolveExternalImage(src, activeRef.current)
+      : resolveNotebookImage(src, notebookRootRef.current, activeRef.current)
+
+  const editor = useEditor({
+    extensions: createExtensions({
+      resolveImageSrc: (src) => resolveImageSrcRef.current(src),
+      onImageFiles: (files, position) => {
+        void imageHandlerRef.current(files, position)
+      },
+      onImageContextMenu: (payload) => imageContextMenuRef.current(payload),
+      onImageDoubleClick: (payload) => imageDoubleClickRef.current(payload),
+    }),
+    content: notesRef.current[INITIAL_PATH],
+    contentType: 'markdown',
+    autofocus: false,
+    editorProps: {
+      attributes: {
+        class: 'mdynote-prosemirror',
+        spellcheck: 'false',
+      },
+    },
+    onUpdate: () => {
+      // 序列化 Markdown 很贵（大笔记 ~2.5ms/次），按键路径上只记脏标记：
+      // 真正需要正文时再从 editor 取（保存、切标签都会现取）。
+      dirtyRef.current = true
+      if (showPreviewRef.current && !previewFrameRef.current) {
+        previewFrameRef.current = window.requestAnimationFrame(() => {
+          previewFrameRef.current = 0
+          if (!editorRef.current?.isDestroyed) {
+            setPreview(editorRef.current?.getMarkdown() ?? '')
+          }
+        })
+      }
+      // 防抖自动保存：以前靠 preview 变化驱动，预览关着时根本不触发。
+      if (
+        activeRef.current &&
+        (notebookRootRef.current || isExternalMarkdownPath(activeRef.current))
+      ) {
+        if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current)
+        autosaveTimerRef.current = window.setTimeout(() => {
+          autosaveTimerRef.current = null
+          if (dirtyRef.current) void saveCurrentRef.current(true)
+        }, 900)
+      }
+    },
+    onFocus: () => {
+      if (userInteractedRef.current) setOutlineArmed(true)
+    },
+  } as never)
+
+  editorRef.current = editor
+
+  imageContextMenuRef.current = ({ src, pos, event }) => {
+    // 独立文件没有笔记区根目录，复制/重命名图片的索引操作不适用。
+    if (isExternalMarkdownPath(activeRef.current)) return
+    editorRef.current?.chain().setNodeSelection(pos).run()
+    setImageMenu({ x: event.clientX, y: event.clientY, src, pos })
+  }
+
+  imageDoubleClickRef.current = ({ src }) => setImagePreview(src)
+
+  imageHandlerRef.current = async (files, position) => {
+    const target = editorRef.current
+    if (!target || target.isDestroyed) return
+    if (isExternalMarkdownPath(activeRef.current)) {
+      message.info('独立文件暂不支持插入图片，已有图片会正常显示')
+      return
+    }
+    const root = notebookRootRef.current
+    const notePath = activeRef.current
+    const nodes: Array<{ type: 'image'; attrs: { src: string; alt: string } }> = []
+    for (const file of files) {
+      try {
+        const src =
+          root && notePath && isTauriRuntime()
+            ? (await saveNotebookImage(root, notePath, file)).path
+            : await fileToDataUrl(file)
+        nodes.push({ type: 'image', attrs: { src, alt: '' } })
+      } catch (error) {
+        message.error(`插入图片失败：${String((error as Error)?.message ?? error)}`)
+      }
+    }
+    if (nodes.length === 0) return
+    // 保存图片期间可能切换了笔记；切走后不要再往新笔记里插旧路径。
+    if (activeRef.current !== notePath || notebookRootRef.current !== root) return
+    const chain = target.chain().focus()
+    if (typeof position === 'number' && Number.isFinite(position)) {
+      const pos = Math.min(Math.max(1, position), target.state.doc.content.size)
+      chain.insertContentAt(pos, nodes)
+    } else {
+      chain.insertContent(nodes)
+    }
+    chain.run()
+  }
+
+  useEffect(() => {
+    if (!editor) return
+    setPreview(editor.getMarkdown())
+  }, [editor])
+
+  useEffect(() => {
+    setImageMenu(null)
+    setImageRename(null)
+    setImagePreview(null)
+  }, [activePath])
+
+  useEffect(() => {
+    if (!editor) return
+    let frame = 0
+    // 一帧内多次 transaction 合并成一次统计 + 一次渲染。
+    const update = () => {
+      if (frame) return
+      frame = window.requestAnimationFrame(() => {
+        frame = 0
+        if (editor.isDestroyed) return
+        const snapshot = readEditorState(editor)
+        setCursorState(snapshot)
+        setOutlineHeadings({
+          path: activeRef.current,
+          headings: snapshot.headings,
+        })
+      })
+    }
+    update()
+    editor.on('transaction', update)
+    return () => {
+      editor.off('transaction', update)
+      if (frame) window.cancelAnimationFrame(frame)
+    }
+  }, [editor])
+
+  // 原型演示用：?table=1 定位表格，?outline=1 定位到「列表」章节
+  useEffect(() => {
+    if (!editor) return
+    let mathTimer: number | undefined
+    let editTimer: number | undefined
+    let menuTimer: number | undefined
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('table') === '1') {
+      const cell = editor.view.dom.querySelector('table td, table th') as HTMLElement | null
+      if (cell) {
+        const position = editor.view.posAtDOM(cell, 0)
+        editor.chain().focus().setTextSelection(position + 1).scrollIntoView().run()
+        cell.closest('table')?.scrollIntoView({ block: 'center' })
+      }
+    }
+    if (params.get('math') === '1') {
+      mathTimer = window.setTimeout(() => {
+        const mathNode = editor.view.dom.querySelector(
+          '.math-node, .tiptap-mathematics-render',
+        )
+        mathNode?.scrollIntoView({ block: 'center' })
+      }, 300)
+    }
+    if (params.get('menu') === '1') {
+      menuTimer = window.setTimeout(() => {
+        const brand = document.querySelector<HTMLElement>('.brand')
+        brand?.click()
+      }, 400)
+    }
+    if (params.get('math') === 'insert') {
+      editTimer = window.setTimeout(() => {
+        editor
+          .chain()
+          .focus()
+          .insertContent({ type: 'inlineMath', attrs: { latex: '' } })
+          .run()
+      }, 500)
+    }
+    if (params.get('math') === 'edit') {
+      editTimer = window.setTimeout(() => {
+        const render = editor.view.dom.querySelector<HTMLElement>('.math-render')
+        render?.click()
+      }, 500)
+    }
+    if (params.get('tabs') === '1') {
+      setOpenPaths(
+        MOCK_ITEMS.filter((item) => item.kind === 'note').map((item) => item.path),
+      )
+    }
+    if (params.get('outline') === '1') {
+      let target = -1
+      editor.state.doc.descendants((node, position) => {
+        if (target < 0 && node.type.name === 'paragraph' && node.textContent.includes('第一项')) {
+          target = position
+        }
+      })
+      if (target >= 0) {
+        editor.chain().focus().setTextSelection(target + 1).scrollIntoView().run()
+      }
+    }
+
+    return () => {
+      if (mathTimer) window.clearTimeout(mathTimer)
+      if (editTimer) window.clearTimeout(editTimer)
+      if (menuTimer) window.clearTimeout(menuTimer)
+    }
+  }, [editor])
+
+  const writeExternalBody = (path: string, body: string) => {
+    const prepared = externalPreparedRef.current[path]
+    const content = prepared ? buildMarkdownFile(prepared, body) : body
+    return writeMarkdownFile(path, content)
+  }
+
+  const switchTo = useCallback(
+    (path: string) => {
+      if (!editor || path === activeRef.current) return
+      // 预热过的笔记可能没有 mtime 基准，切进来时补一次（异步，失败忽略）
+      if (notebookRootRef.current && fileMtimeRef.current[path] === undefined) {
+        const root = notebookRootRef.current
+        void readNoteModified(root, path)
+          .then((mtime) => {
+            if (mtime && fileMtimeRef.current[path] === undefined) {
+              fileMtimeRef.current[path] = mtime
+            }
+          })
+          .catch(() => undefined)
+      }
+      const oldPath = activeRef.current
+      const oldIsPlain = oldPath ? isPlainTextPath(oldPath) : false
+      if (oldPath) {
+        if (oldIsPlain) {
+          cursorByPathRef.current[oldPath] =
+            plainTextareaRef.current?.selectionStart ?? cursorByPathRef.current[oldPath] ?? 0
+          scrollByPathRef.current[oldPath] = plainTextareaRef.current?.scrollTop ?? 0
+        } else {
+          cursorByPathRef.current[oldPath] = editor.state.selection.from
+          if (scrollRef.current) {
+            scrollByPathRef.current[oldPath] = scrollRef.current.scrollTop
+          }
+        }
+      }
+      const oldBody = oldPath
+        ? oldIsPlain
+          ? plainTextRef.current
+          : editor.getMarkdown()
+        : ''
+      const oldDirty = oldIsPlain ? plainDirtyRef.current : dirtyRef.current
+      if (oldPath) {
+        notesRef.current[oldPath] = oldBody
+        searchTextRef.current[oldPath] = searchTextFor(oldPath, oldBody)
+        // 没有改动过就不写盘：切走/后台的标签不制造无谓写入，避免覆盖 Syncthing 同步过来的内容
+        if (oldDirty) {
+          if (isExternalMarkdownPath(oldPath)) {
+            void writeExternalBody(oldPath, oldBody).catch(() => undefined)
+          } else if (notebookRootRef.current) {
+            if (oldIsPlain) {
+              void writeNote(notebookRootRef.current, oldPath, oldBody).catch(() => undefined)
+            } else {
+              const oldItem = itemsRef.current.find((item) => item.path === oldPath)
+              const frontmatter = {
+                ...(frontmatterRef.current[oldPath] ?? {}),
+                title: oldItem?.title ?? '未命名',
+              }
+              void writeNote(
+                notebookRootRef.current,
+                oldPath,
+                joinFrontmatter(frontmatter, oldBody),
+              ).catch(() => undefined)
+            }
+          }
+        }
+      }
+      if (autosaveTimerRef.current) {
+        window.clearTimeout(autosaveTimerRef.current)
+        autosaveTimerRef.current = null
+      }
+      dirtyRef.current = false
+      plainDirtyRef.current = false
+      activeRef.current = path
+      setOutlineArmed(false)
+      setActivePath(path)
+      const targetIsPlain = isPlainTextPath(path)
+      const savedCursor = cursorByPathRef.current[path]
+      if (targetIsPlain) {
+        const body = notesRef.current[path] ?? ''
+        plainTextRef.current = body
+        setPlainText(body)
+        setPlainSelection(savedCursor ?? 0)
+        clearEditorContent(editor)
+        const savedScroll = scrollByPathRef.current[path]
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            const textarea = plainTextareaRef.current
+            if (!textarea) return
+            const position = Math.min(Math.max(0, savedCursor ?? 0), textarea.value.length)
+            textarea.setSelectionRange(position, position)
+            textarea.scrollTop = savedScroll ?? 0
+          })
+        })
+      } else {
+        plainTextRef.current = ''
+        setPlainText('')
+        setPlainSelection(0)
+        loadMarkdownContent(editor, notesRef.current[path] ?? '')
+        if (savedCursor) {
+          editor.commands.setTextSelection(
+            Math.min(Math.max(1, savedCursor), editor.state.doc.content.size),
+          )
+        }
+        const savedScroll = scrollByPathRef.current[path]
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            if (savedScroll !== undefined) {
+              if (scrollRef.current) scrollRef.current.scrollTop = savedScroll
+            } else if (savedCursor) {
+              const position = Math.min(
+                Math.max(1, savedCursor),
+                editor.state.doc.content.size,
+              )
+              editor.chain().setTextSelection(position).scrollIntoView().run()
+            }
+          })
+        })
+      }
+      setOpenPaths((previous) =>
+        previous.includes(path) ? previous : [...previous, path],
+      )
+    },
+    [editor],
+  )
+
+  const syncMetaFromItems = (nextItems: WorkspaceItem[], persist = true) => {
+    if (!notebookRoot) return
+    const previous = new Map(
+      [...metaRef.current.folders, ...metaRef.current.notes].map((entry) => [
+        entry.path,
+        entry,
+      ]),
+    )
+    const folders = []
+    const notes = []
+    for (const item of nextItems) {
+      const old = previous.get(item.path)
+      const entry = {
+        path: item.path,
+        created: old?.created || item.created,
+        modified: item.modified,
+        title: item.title,
+      }
+      if (item.kind === 'folder') folders.push(entry)
+      else if (item.kind === 'note') notes.push(entry)
+    }
+    const meta: NotebookMeta = { version: 1, folders, notes }
+    metaRef.current = meta
+    // 自动保存只更新内存里的 meta，不重写同步文件 meta.yaml：
+    // 否则每次停手都要重写整份 YAML，Syncthing 下也会制造无谓改动。
+    // 待写状态由低频定时器（3 小时）或手动保存/结构变化负责落盘。
+    if (!persist) {
+      metaDirtyRef.current = true
+      return
+    }
+    metaDirtyRef.current = false
+    void saveNotebookMeta(notebookRoot, meta).catch((error) => {
+      message.error(`保存 meta.yaml 失败：${String(error)}`)
+    })
+  }
+
+  const openNote = useCallback(
+    async (path: string) => {
+      if (notesRef.current[path] === undefined && notebookRootRef.current) {
+        try {
+          const raw = await readNote(notebookRootRef.current, path)
+          const mtime = await readNoteModified(notebookRootRef.current, path).catch(() => 0)
+          if (mtime) fileMtimeRef.current[path] = mtime
+          if (isPlainTextPath(path)) {
+            notesRef.current[path] = raw
+            frontmatterRef.current[path] = {}
+          } else {
+            const parsed = splitFrontmatter(raw)
+            notesRef.current[path] = parsed.body
+            frontmatterRef.current[path] = parsed.data
+          }
+        } catch {
+          notesRef.current[path] = ''
+          frontmatterRef.current[path] = {}
+        }
+      }
+      if (notebookRootRef.current && fileMtimeRef.current[path] === undefined) {
+        const mtime = await readNoteModified(notebookRootRef.current, path).catch(() => 0)
+        if (mtime) fileMtimeRef.current[path] = mtime
+      }
+      switchTo(path)
+    },
+    [switchTo],
+  )
+
+  const cacheExternalFile = (path: string, raw: string) => {
+    const prepared = prepareMarkdownFile(raw)
+    externalPreparedRef.current[path] = prepared
+    externalTitleRef.current[path] = externalTitleFor(path, prepared.data)
+    notesRef.current[path] = prepared.body
+    frontmatterRef.current[path] = prepared.data
+    searchTextRef.current[path] = searchTextFor(path, prepared.body)
+  }
+
+  const openExternalContent = useCallback(
+    (path: string, raw: string) => {
+      cacheExternalFile(path, raw)
+      setExternalTabPaths((previous) =>
+        previous.includes(path) ? previous : [...previous, path],
+      )
+      switchTo(path)
+    },
+    [switchTo],
+  )
+
+  const openExternalPath = useCallback(
+    async (path: string) => {
+      if (!isTauriRuntime() || !isExternalMarkdownPath(path)) return
+      if (
+        externalTabPathsRef.current.includes(path) &&
+        notesRef.current[path] !== undefined
+      ) {
+        switchTo(path)
+        return
+      }
+      try {
+        const raw = await readMarkdownFile(path)
+        openExternalContent(path, raw)
+      } catch (error) {
+        message.error(`打开文件失败：${String(error)}`)
+      }
+    },
+    [openExternalContent, switchTo],
+  )
+
+  // 恢复上次独立打开的 md；路径不存在时静默忽略。
+  const restoreExternalTabs = useCallback(async () => {
+    if (externalSessionReadyRef.current) return
+    externalSessionReadyRef.current = true
+    if (!isTauriRuntime()) return
+
+    const stored = externalSessionAtStartRef.current
+    if (stored.paths.length === 0) return
+    const loaded = await Promise.all(
+      stored.paths.map(async (path) => {
+        try {
+          return { path, raw: await readMarkdownFile(path) }
+        } catch {
+          return null
+        }
+      }),
+    )
+    const valid = loaded.filter(
+      (entry): entry is { path: string; raw: string } => entry !== null,
+    )
+    const validPaths = valid.map((entry) => entry.path)
+    setExternalTabPaths(validPaths)
+    for (const entry of valid) cacheExternalFile(entry.path, entry.raw)
+    if (validPaths.length === 0) return
+
+    setOpenPaths((previous) => {
+      const next = [...previous]
+      for (const path of validPaths) {
+        if (!next.includes(path)) next.push(path)
+      }
+      return next
+    })
+    if (stored.active && validPaths.includes(stored.active)) {
+      switchTo(stored.active)
+    }
+  }, [switchTo])
+
+  // 从资源管理器拖入 .md/.markdown：作为独立标签页打开，不进入文件树。
+  useEffect(() => {
+    if (!isTauriRuntime()) return
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type !== 'drop') return
+        for (const path of event.payload.paths) {
+          if (isExternalMarkdownPath(path)) void openExternalPath(path)
+        }
+      })
+      .then((stop) => {
+        if (disposed) stop()
+        else unlisten = stop
+      })
+      .catch(() => undefined)
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [openExternalPath])
+
+  const openSearchResult = async (
+    path: string,
+    query: string,
+    match: 'title' | 'content',
+  ) => {
+    await openNote(path)
+    if (isPlainTextPath(path)) {
+      window.setTimeout(() => {
+        const textarea = plainTextareaRef.current
+        if (!textarea) return
+        const text = textarea.value
+        const index =
+          match === 'content' && query
+            ? text.toLowerCase().indexOf(query.toLowerCase())
+            : 0
+        const start = index >= 0 ? index : 0
+        textarea.focus()
+        textarea.setSelectionRange(
+          start,
+          match === 'content' ? start + query.length : start,
+        )
+      }, 0)
+      return
+    }
+    if (!editor) return
+    window.setTimeout(() => {
+      const hits = findInDocument(editor, query)
+      if (hits.length > 0) {
+        editor.commands.focus()
+        selectFindMatch(editor, hits[0])
+      } else if (match === 'title') {
+        editor.commands.focus()
+        editor.commands.setTextSelection(1)
+      }
+    }, 0)
+  }
+
+  const applyNotebook = async (data: NotebookData) => {
+    // 切换笔记区前，把上一份 meta 的待写改动落盘（低频自动保存兜底）
+    if (
+      notebookRootRef.current &&
+      notebookRootRef.current !== data.root &&
+      metaDirtyRef.current
+    ) {
+      void saveNotebookMeta(notebookRootRef.current, metaRef.current).catch(() => undefined)
+      metaDirtyRef.current = false
+    }
+    const token = ++notebookLoadTokenRef.current
+    uiStateReadyRef.current = false
+    const loadedMeta = await loadNotebookMeta(data.root)
+    const loadedUi = await loadNotebookUiState(data.root)
+    const loadedSettings = await loadNotebookSettings(data.root)
+    const nextSettings = loadedSettings ?? settingsRef.current
+    setSettings(nextSettings)
+    settingsRef.current = nextSettings
+    // 每次打开都写回规范化后的设置，顺便给旧文件补上新字段。
+    void saveNotebookSettings(data.root, nextSettings).catch((error) => {
+      message.error(`保存 settings.json 失败：${String(error)}`)
+    })
+    if (loadedUi?.sidebarWidth !== undefined) {
+      sidebarResize.setWidth(loadedUi.sidebarWidth)
+    }
+    if (loadedUi?.outlineWidth !== undefined) {
+      outlineResize.setWidth(loadedUi.outlineWidth)
+    }
+    const merged = notebookItemsWithMeta(data, loadedMeta)
+    const mapped = merged.items
+    metaRef.current = merged.meta
+    void saveNotebookMeta(data.root, merged.meta).catch((error) => {
+      message.error(`保存 meta.yaml 失败：${String(error)}`)
+    })
+    const allFolderKeys = mapped
+      .filter((item) => item.kind === 'folder')
+      .map((item) => item.path)
+    const collapseLegacyTree =
+      loadedUi?.legacyVersion === true && nextSettings.defaultTreeCollapsed
+    const collapseLegacyOutline =
+      loadedUi?.legacyVersion === true && nextSettings.defaultOutlineCollapsed
+    setTreeExpandedKeys(
+      collapseLegacyTree
+        ? []
+        : loadedUi?.treeExpanded ??
+            (nextSettings.defaultTreeCollapsed ? [] : allFolderKeys),
+    )
+    const keptExternalOutline = Object.fromEntries(
+      Object.entries(outlineCollapsed).filter(([path]) =>
+        isExternalMarkdownPath(path),
+      ),
+    )
+    setOutlineCollapsed(
+      collapseLegacyOutline
+        ? keptExternalOutline
+        : {
+            ...keptExternalOutline,
+            ...Object.fromEntries(
+              Object.entries(loadedUi?.outlineCollapsed ?? {}).filter(
+                ([path]) => !isExternalMarkdownPath(path),
+              ),
+            ),
+          },
+    )
+    const noteEntries = data.entries.filter((entry) => entry.kind === 'note')
+    const notePaths = new Set(
+      mapped.filter((item) => item.kind === 'note').map((item) => item.path),
+    )
+    const savedOpenPaths = (loadedUi?.openPaths ?? []).filter((path) =>
+      notePaths.has(path),
+    )
+    const first = mapped.find((item) => item.kind === 'note')
+    const hasSavedUi = loadedUi !== null
+    const savedActive = notePaths.has(loadedUi?.activePath ?? '')
+      ? loadedUi!.activePath
+      : ''
+    // 有 ui-state 时尊重“关掉了所有标签”的空状态；只有首次打开笔记区才自动开第一篇。
+    const restoredActive =
+      savedActive || savedOpenPaths[0] || (hasSavedUi ? '' : (first?.path ?? ''))
+    const restoredOpenPaths = hasSavedUi
+      ? [...savedOpenPaths]
+      : restoredActive
+        ? [restoredActive]
+        : []
+    if (restoredActive && !restoredOpenPaths.includes(restoredActive)) {
+      restoredOpenPaths.push(restoredActive)
+    }
+    // 已加载的独立文件标签跨笔记区保留；首次启动时等 restoreExternalTabs 再追加。
+    const externalOpen = externalSessionReadyRef.current
+      ? externalTabPathsRef.current
+      : []
+    const restoredTabs = [
+      ...restoredOpenPaths,
+      ...externalOpen.filter((path) => !restoredOpenPaths.includes(path)),
+    ]
+    const withoutExternal = <Value,>(record: Record<string, Value>) =>
+      Object.fromEntries(
+        Object.entries(record).filter(([path]) => !isExternalMarkdownPath(path)),
+      ) as Record<string, Value>
+    const onlyExternal = <Value,>(record: Record<string, Value>) =>
+      Object.fromEntries(
+        Object.entries(record).filter(([path]) => isExternalMarkdownPath(path)),
+      ) as Record<string, Value>
+    cursorByPathRef.current = {
+      ...onlyExternal(cursorByPathRef.current),
+      ...withoutExternal(loadedUi?.cursor ?? {}),
+    }
+    scrollByPathRef.current = {
+      ...onlyExternal(scrollByPathRef.current),
+      ...withoutExternal(loadedUi?.scroll ?? {}),
+    }
+
+    setNotebookRoot(data.root)
+    setNotebookName(data.name)
+    moveHistoryRef.current = []
+    setMoveHistory([])
+    setOutlineArmed(false)
+    try {
+      localStorage.setItem(NOTEBOOK_ROOT_KEY, data.root)
+      localStorage.removeItem(LEGACY_NOTEBOOK_ROOT_KEY)
+    } catch {
+      // localStorage 不可用时只影响下次自动打开
+    }
+    setItems(mapped)
+    notesRef.current = onlyExternal(notesRef.current)
+    frontmatterRef.current = onlyExternal(frontmatterRef.current)
+    searchTextRef.current = onlyExternal(searchTextRef.current)
+    // 在读到目标笔记前先清空 active，避免旧笔记路径被自动保存到新笔记区。
+    activeRef.current = ''
+    setActivePath('')
+    setOpenPaths([])
+    setFindOpen(false)
+
+    // 只同步读当前打开的笔记，先把界面立起来；其余文件后台分批读取。
+    if (restoredActive) {
+      const restoredIsPlain = isPlainTextPath(restoredActive)
+      try {
+        const raw = await readNote(data.root, restoredActive)
+        const mtime = await readNoteModified(data.root, restoredActive).catch(() => 0)
+        if (mtime) fileMtimeRef.current[restoredActive] = mtime
+        if (token !== notebookLoadTokenRef.current) return
+        if (restoredIsPlain) {
+          notesRef.current[restoredActive] = raw
+          frontmatterRef.current[restoredActive] = {}
+          searchTextRef.current[restoredActive] = searchTextFor(restoredActive, raw)
+        } else {
+          const parsed = splitFrontmatter(raw)
+          notesRef.current[restoredActive] = parsed.body
+          frontmatterRef.current[restoredActive] = parsed.data
+          searchTextRef.current[restoredActive] = searchTextFor(restoredActive, parsed.body)
+        }
+      } catch {
+        if (token !== notebookLoadTokenRef.current) return
+        notesRef.current[restoredActive] = ''
+        frontmatterRef.current[restoredActive] = {}
+      }
+      activeRef.current = restoredActive
+      setActivePath(restoredActive)
+      setOpenPaths(restoredTabs)
+      const savedCursor = cursorByPathRef.current[restoredActive]
+      const savedScroll = scrollByPathRef.current[restoredActive]
+      if (restoredIsPlain) {
+        const body = notesRef.current[restoredActive] ?? ''
+        plainTextRef.current = body
+        setPlainText(body)
+        setPlainSelection(savedCursor ?? 0)
+        if (editor) clearEditorContent(editor)
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            const textarea = plainTextareaRef.current
+            if (!textarea) return
+            const position = Math.min(Math.max(0, savedCursor ?? 0), textarea.value.length)
+            textarea.setSelectionRange(position, position)
+            textarea.scrollTop = savedScroll ?? 0
+          })
+        })
+      } else {
+        plainTextRef.current = ''
+        setPlainText('')
+        setPlainSelection(0)
+        if (editor) loadMarkdownContent(editor, notesRef.current[restoredActive] ?? '')
+        if (savedCursor && editor) {
+          const position = Math.min(
+            Math.max(1, savedCursor),
+            editor.state.doc.content.size,
+          )
+          editor.commands.setTextSelection(position)
+        }
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            if (savedScroll !== undefined) {
+              if (scrollRef.current) scrollRef.current.scrollTop = savedScroll
+            } else if (savedCursor && editor) {
+              const position = Math.min(
+                Math.max(1, savedCursor),
+                editor.state.doc.content.size,
+              )
+              editor.chain().setTextSelection(position).scrollIntoView().run()
+            }
+          })
+        })
+      }
+    } else {
+      activeRef.current = ''
+      setActivePath('')
+      setOpenPaths(externalOpen)
+      plainTextRef.current = ''
+      setPlainText('')
+      setPlainSelection(0)
+      if (editor) clearEditorContent(editor)
+    }
+    setPreview(isPlainTextPath(activeRef.current) ? '' : editor?.getMarkdown() ?? '')
+    uiStateReadyRef.current = true
+    message.success(`已打开笔记区「${data.name}」`)
+
+    // 后台预热搜索/切换所需正文，避免几百篇笔记时阻塞首屏。
+    void (async () => {
+      const chunkSize = 8
+      for (let index = 0; index < noteEntries.length; index += chunkSize) {
+        if (token !== notebookLoadTokenRef.current) return
+        await Promise.all(
+          noteEntries.slice(index, index + chunkSize).map(async (entry) => {
+            if (notesRef.current[entry.path] !== undefined) return
+            try {
+              const raw = await readNote(data.root, entry.path)
+              if (isPlainTextPath(entry.path)) {
+                notesRef.current[entry.path] = raw
+                frontmatterRef.current[entry.path] = {}
+                searchTextRef.current[entry.path] = searchTextFor(entry.path, raw)
+              } else {
+                const parsed = splitFrontmatter(raw)
+                notesRef.current[entry.path] = parsed.body
+                frontmatterRef.current[entry.path] = parsed.data
+                searchTextRef.current[entry.path] = searchTextFor(entry.path, parsed.body)
+              }
+            } catch {
+              notesRef.current[entry.path] = ''
+              frontmatterRef.current[entry.path] = {}
+            }
+          }),
+        )
+        await new Promise((resolve) => window.setTimeout(resolve, 0))
+      }
+    })()
+  }
+
+  useEffect(() => {
+    if (!editor || !isTauriRuntime()) return
+    if (FORCE_WELCOME) {
+      setBooting(false)
+      void restoreExternalTabs()
+      return
+    }
+    const root = readSavedNotebookRoot()
+    if (!root) {
+      setBooting(false)
+      void restoreExternalTabs()
+      return
+    }
+    void scanNotebook(root)
+      .then(async (data) => {
+        await applyNotebook(data)
+        // 笔记区铺好后再撤启动页，用户不会先看到欢迎页。
+        setBooting(false)
+        void restoreExternalTabs().catch(() => undefined)
+      })
+      .catch(() => {
+        try {
+          localStorage.removeItem(NOTEBOOK_ROOT_KEY)
+          localStorage.removeItem(LEGACY_NOTEBOOK_ROOT_KEY)
+        } catch {
+          // ignore
+        }
+        setBooting(false)
+        void restoreExternalTabs()
+      })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor])
+
+  // 独立文件标签只在客户端本地记录，不写进笔记区的 ui-state.json。
+  useEffect(() => {
+    if (!externalSessionReadyRef.current) return
+    saveExternalTabsSession({
+      paths: externalTabPaths,
+      active: isExternalMarkdownPath(activePath) ? activePath : '',
+    })
+  }, [externalTabPaths, activePath])
+
+  // 标签拖拽排序后同步独立文件的顺序，下次启动按同样顺序恢复。
+  useEffect(() => {
+    const ordered = openPaths.filter((path) => isExternalMarkdownPath(path))
+    if (ordered.length !== externalTabPaths.length) return
+    if (ordered.every((path) => externalTabPaths.includes(path))) {
+      if (ordered.some((path, index) => path !== externalTabPaths[index])) {
+        setExternalTabPaths(ordered)
+      }
+    }
+  }, [openPaths, externalTabPaths])
+
+  const buildNotebookUiSnapshot = () => {
+    const isNotebookPath = (path: string) => !isExternalMarkdownPath(path)
+    return {
+      version: 2 as const,
+      openPaths: openPaths.filter(isNotebookPath),
+      activePath: isExternalMarkdownPath(activePath) ? '' : activePath,
+      cursor: Object.fromEntries(
+        Object.entries(cursorByPathRef.current).filter(([path]) =>
+          isNotebookPath(path),
+        ),
+      ),
+      scroll: Object.fromEntries(
+        Object.entries(scrollByPathRef.current).filter(([path]) =>
+          isNotebookPath(path),
+        ),
+      ),
+      treeExpanded: treeExpandedKeys,
+      outlineCollapsed: Object.fromEntries(
+        Object.entries(outlineCollapsedRef.current).filter(([path]) =>
+          isNotebookPath(path),
+        ),
+      ),
+      sidebarWidth: sidebarResize.width,
+      outlineWidth: outlineResize.width,
+    }
+  }
+  uiSnapshotRef.current = buildNotebookUiSnapshot
+
+  useEffect(() => {
+    if (!notebookRoot || !uiStateReadyRef.current) return
+    const snapshot = buildNotebookUiSnapshot
+    const timer = window.setTimeout(() => {
+      void saveNotebookUiState(notebookRoot, snapshot()).catch(() => undefined)
+    }, 300)
+    const preserve = () => {
+      void saveNotebookUiState(notebookRoot, snapshot()).catch(() => undefined)
+    }
+    window.addEventListener('beforeunload', preserve)
+    window.addEventListener('pagehide', preserve)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('beforeunload', preserve)
+      window.removeEventListener('pagehide', preserve)
+    }
+  }, [
+    notebookRoot,
+    openPaths,
+    activePath,
+    treeExpandedKeys,
+    sidebarResize.width,
+    outlineResize.width,
+    scrollTick,
+  ])
+
+  // 点窗口 X 关闭时先保存最新 ui-state（大纲折叠只在这里落盘），再让 Rust 退出进程。
+  useEffect(() => {
+    if (!isTauriRuntime()) return
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    let closing = false
+
+    const saveAndExit = (event: { preventDefault: () => void }) => {
+      if (closing) return
+      event.preventDefault()
+      closing = true
+      const exit = () => {
+        void exitApp().catch(() => {
+          // 命令不可用时退回普通 close，allowClose 由 closing 保证不会再次拦截。
+          void getCurrentWindow().close().catch(() => undefined)
+        })
+      }
+      const root = notebookRootRef.current
+      if (!root || !uiStateReadyRef.current) {
+        exit()
+        return
+      }
+      const timeout = new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 800)
+      })
+      void Promise.race([
+        saveNotebookUiState(root, uiSnapshotRef.current()).catch(() => undefined),
+        timeout,
+      ]).finally(exit)
+    }
+
+    try {
+      void getCurrentWindow()
+        .onCloseRequested(saveAndExit)
+        .then((stop) => {
+          if (disposed) stop()
+          else unlisten = stop
+        })
+        .catch(() => undefined)
+    } catch {
+      // 测试或非 Tauri 环境没有 window API 时忽略。
+    }
+
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!editor || !activePath || isPlainTextPath(activePath)) return
+    const update = () => {
+      cursorByPathRef.current[activePath] = editor.state.selection.from
+    }
+    editor.on('selectionUpdate', update)
+    return () => {
+      editor.off('selectionUpdate', update)
+    }
+  }, [editor, activePath])
+
+  useEffect(() => {
+    if (!activePath) return
+    const element = isPlainTextPath(activePath)
+      ? plainTextareaRef.current
+      : scrollRef.current
+    if (!element) return
+    let timer = 0
+    const update = () => {
+      scrollByPathRef.current[activePath] = element.scrollTop
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => setScrollTick((value) => value + 1), 250)
+    }
+    element.addEventListener('scroll', update, { passive: true })
+    return () => {
+      window.clearTimeout(timer)
+      element.removeEventListener('scroll', update)
+    }
+  }, [activePath, editor])
+
+  const handleOpenNotebook = async () => {
+    if (!isTauriRuntime()) {
+      message.info('打开笔记区需要在 Tauri 客户端中使用')
+      return
+    }
+    setNotebookBusy(true)
+    try {
+      const data = await openNotebookFolder()
+      if (data) await applyNotebook(data)
+    } catch (error) {
+      message.error(`打开笔记区失败：${String(error)}`)
+    } finally {
+      setNotebookBusy(false)
+    }
+  }
+
+  const handleOpenExternalFile = async () => {
+    if (!isTauriRuntime()) {
+      message.info('打开文件需要在 Tauri 客户端中使用')
+      return
+    }
+    try {
+      const file = await openMarkdownFile()
+      if (!file) return
+      if (
+        externalTabPathsRef.current.includes(file.path) &&
+        notesRef.current[file.path] !== undefined
+      ) {
+        switchTo(file.path)
+        return
+      }
+      openExternalContent(file.path, file.content)
+    } catch (error) {
+      message.error(`打开文件失败：${String(error)}`)
+    }
+  }
+
+  const handleCreateNotebook = async () => {
+    const name = newNotebookName.trim()
+    if (!name) {
+      message.warning('请填写笔记区名称')
+      return
+    }
+    if (!isTauriRuntime()) {
+      message.info('新建笔记区需要在 Tauri 客户端中使用')
+      return
+    }
+
+    setNotebookBusy(true)
+    try {
+      const parent = await pickFolder()
+      if (!parent) return
+      const data = await createNotebook(parent, name)
+      setNewNotebookOpen(false)
+      setNewNotebookName('')
+      await applyNotebook(data)
+    } catch (error) {
+      message.error(`新建笔记区失败：${String(error)}`)
+    } finally {
+      setNotebookBusy(false)
+    }
+  }
+
+  const closeClient = () => {
+    if (activeRef.current) {
+      if (isPlainTextPath(activeRef.current)) {
+        cursorByPathRef.current[activeRef.current] =
+          plainTextareaRef.current?.selectionStart ?? 0
+        scrollByPathRef.current[activeRef.current] =
+          plainTextareaRef.current?.scrollTop ?? 0
+      } else if (editor) {
+        cursorByPathRef.current[activeRef.current] = editor.state.selection.from
+        if (scrollRef.current) {
+          scrollByPathRef.current[activeRef.current] = scrollRef.current.scrollTop
+        }
+      }
+    }
+    if (notebookRoot && uiStateReadyRef.current) {
+      void saveNotebookUiState(
+        notebookRoot,
+        buildNotebookUiSnapshot(),
+      ).catch(() => undefined)
+    }
+    if (isTauriRuntime()) {
+      void getCurrentWindow().close()
+    } else {
+      window.close()
+    }
+  }
+
+  const reorderTab = (
+    from: string,
+    to: string,
+    side: 'before' | 'after' = 'before',
+  ) => {
+    setOpenPaths((previous) => {
+      if (from === to) return previous
+      const fromIndex = previous.indexOf(from)
+      if (fromIndex < 0) return previous
+      const next = [...previous]
+      next.splice(fromIndex, 1)
+      const toIndex = next.indexOf(to)
+      if (toIndex < 0) return previous
+      next.splice(side === 'after' ? toIndex + 1 : toIndex, 0, from)
+      return next
+    })
+  }
+
+  useEffect(() => {
+    const resolveDropTarget = (
+      clientX: number,
+      clientY: number,
+      fromPath: string,
+    ): { path: string; side: 'before' | 'after' } | null => {
+      const element = document.elementFromPoint(clientX, clientY)
+      const target = element?.closest<HTMLElement>('[data-tab-path]')
+      const targetPath = target?.dataset.tabPath
+      if (!targetPath || targetPath === fromPath) return null
+      const rect = target.getBoundingClientRect()
+      return {
+        path: targetPath,
+        side: clientX < rect.left + rect.width / 2 ? 'before' : 'after',
+      }
+    }
+
+    const move = (event: PointerEvent) => {
+      const drag = pointerDragRef.current
+      if (!drag) return
+      if (!drag.active) {
+        const distance = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY)
+        if (distance < 5) return
+        drag.active = true
+        setDraggedTab(drag.path)
+      }
+      const nextTarget = resolveDropTarget(event.clientX, event.clientY, drag.path)
+      setDropTarget((previous) =>
+        previous?.path === nextTarget?.path && previous?.side === nextTarget?.side
+          ? previous
+          : nextTarget,
+      )
+      event.preventDefault()
+    }
+
+    const finish = (event: PointerEvent) => {
+      const drag = pointerDragRef.current
+      if (!drag) return
+      pointerDragRef.current = null
+      if (drag.active) {
+        setDraggedTab(null)
+        setDropTarget(null)
+        suppressTabClickRef.current = true
+        const target = resolveDropTarget(event.clientX, event.clientY, drag.path)
+        if (target) reorderTab(drag.path, target.path, target.side)
+        window.setTimeout(() => {
+          suppressTabClickRef.current = false
+        }, 0)
+      }
+    }
+
+    const cancel = () => {
+      pointerDragRef.current = null
+      setDraggedTab(null)
+      setDropTarget(null)
+    }
+
+    window.addEventListener('pointermove', move, { passive: false })
+    window.addEventListener('pointerup', finish)
+    window.addEventListener('pointercancel', cancel)
+    return () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', finish)
+      window.removeEventListener('pointercancel', cancel)
+    }
+  }, [reorderTab])
+
+  const closeTab = (path: string) => {
+    if (!path) return
+    const index = openPaths.indexOf(path)
+    if (index < 0) return
+    const next = openPaths.filter((candidate) => candidate !== path)
+    const wasActive = path === activeRef.current
+
+    if (wasActive && next.length === 0) {
+      // 关掉最后一个标签：先按当前路径落盘（保存函数在第一个 await 前已取好正文），
+      // 再把编辑区清空，显示没有纸的空状态。缓存的正文保留，重新打开时还在。
+      if (autosaveTimerRef.current) {
+        window.clearTimeout(autosaveTimerRef.current)
+        autosaveTimerRef.current = null
+      }
+      void saveCurrent(true)
+      dirtyRef.current = false
+      activeRef.current = ''
+      setActivePath('')
+      setPreview('')
+      setOutlineArmed(false)
+      setFindOpen(false)
+      plainTextRef.current = ''
+      setPlainText('')
+      setPlainSelection(0)
+      setCursorState(null)
+      setOutlineHeadings({ path: '', headings: [] })
+      editor?.commands.setContent('', { emitUpdate: false } as never)
+    }
+
+    setOpenPaths(next)
+    if (wasActive && next.length > 0) {
+      switchTo(next[Math.min(index, next.length - 1)])
+    }
+    delete scrollByPathRef.current[path]
+    delete cursorByPathRef.current[path]
+    if (isExternalMarkdownPath(path)) {
+      setExternalTabPaths((previous) =>
+        previous.filter((candidate) => candidate !== path),
+      )
+      delete externalPreparedRef.current[path]
+      delete externalTitleRef.current[path]
+      delete notesRef.current[path]
+      delete frontmatterRef.current[path]
+      delete searchTextRef.current[path]
+    }
+  }
+
+  const expandTreeForPath = (path: string) => {
+    const ancestors = ancestorFolders(path)
+    if (ancestors.length === 0) return
+    setTreeExpandedKeys((previous) => {
+      const next = [...previous]
+      let changed = false
+      for (const folder of ancestors) {
+        if (!next.includes(folder)) {
+          next.push(folder)
+          changed = true
+        }
+      }
+      return changed ? next : previous
+    })
+  }
+
+  const createNote = async (parent: string) => {
+    // 欢迎页状态下新建只会留在内存里，关掉就没了，所以直接引导去开笔记区。
+    if (!notebookRoot && isTauriRuntime()) {
+      message.warning('请先打开笔记区：点左上角 mdynote →「打开笔记区」或「新建笔记区」')
+      return
+    }
+
+    if (notebookRoot) {
+      try {
+        const filename = uniqueChildPath(items, parent, '未命名.md')
+          .split('/')
+          .pop()!
+          .replace(/\.md$/i, '')
+        const entry = await createNoteFile(notebookRoot, parent, filename)
+        const item = entryToItem(entry)
+        const nextItems = [...items, item]
+        setItems(nextItems)
+        syncMetaFromItems(nextItems)
+        notesRef.current[item.path] = ''
+        frontmatterRef.current[item.path] = { title: '未命名' }
+        switchTo(item.path)
+        expandTreeForPath(item.path)
+        requestRename(item.path)
+      } catch (error) {
+        message.error(`新建笔记失败：${String(error)}`)
+      }
+      return
+    }
+
+    const path = uniqueChildPath(items, parent, '未命名.md')
+    const now = instantString(Date.now())
+    const body = ''
+    const item: WorkspaceItem = {
+      path,
+      kind: 'note',
+      title: '未命名',
+      created: now,
+      modified: now,
+      body,
+    }
+    setItems((previous) => [...previous, item])
+    notesRef.current[path] = body
+    switchTo(path)
+    expandTreeForPath(path)
+    requestRename(path)
+  }
+
+  const createFolder = async (parent: string) => {
+    // 欢迎页状态下新建只会留在内存里，关掉就没了，所以直接引导去开笔记区。
+    if (!notebookRoot && isTauriRuntime()) {
+      message.warning('请先打开笔记区：点左上角 mdynote →「打开笔记区」或「新建笔记区」')
+      return
+    }
+
+    if (notebookRoot) {
+      try {
+        const folderName = uniqueChildPath(items, parent, '新建文件夹')
+          .split('/')
+          .pop()!
+        const entry = await createNoteFolder(notebookRoot, parent, folderName)
+        const item = entryToItem(entry)
+        const nextItems = [...items, item]
+        setItems(nextItems)
+        syncMetaFromItems(nextItems)
+        expandTreeForPath(item.path)
+        requestRename(item.path)
+      } catch (error) {
+        message.error(`新建文件夹失败：${String(error)}`)
+      }
+      return
+    }
+
+    const path = uniqueChildPath(items, parent, '新建文件夹')
+    const now = instantString(Date.now())
+    setItems((previous) => [
+      ...previous,
+      { path, kind: 'folder', title: '新建文件夹', created: now, modified: now },
+    ])
+    expandTreeForPath(path)
+    requestRename(path)
+  }
+
+  const saveAsMarkdown = (path: string) => {
+    const external = isExternalMarkdownPath(path)
+    const item = items.find((candidate) => candidate.path === path)
+    if (!item && !external) return
+    const plain = isPlainTextPath(path)
+    const body =
+      path === activeRef.current
+        ? plain
+          ? plainTextRef.current
+          : editor?.getMarkdown() ?? ''
+        : notesRef.current[path] ?? ''
+    const filename = plain
+      ? path.split('/').pop() ?? 'note.txt'
+      : external
+        ? path.replace(/\\/g, '/').split('/').pop() ?? 'note.md'
+        : titleToFilename(item!.title)
+    const blob = new Blob([body], {
+      type: plain ? 'text/plain;charset=utf-8' : 'text/markdown;charset=utf-8',
+    })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = filename
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    URL.revokeObjectURL(url)
+    message.success(`已导出 ${filename}`)
+  }
+
+  const revealInFileSystem = (path: string) => {
+    if (notebookRoot) {
+      void revealNotebookPath(notebookRoot, path).catch((error) => {
+        message.error(`打开文件管理器失败：${String(error)}`)
+      })
+      return
+    }
+    message.info('打开真实笔记区后才能定位文件')
+  }
+
+  const saveCurrent = async (silent = false) => {
+    const path = activeRef.current
+    if (!path) return
+    // 冲突还没处理完，先不要自动覆盖磁盘
+    if (conflictPathRef.current === path) return
+    if (
+      deletingPathRef.current &&
+      (path === deletingPathRef.current || path.startsWith(`${deletingPathRef.current}/`))
+    ) {
+      return
+    }
+    // 移动的异步窗口里不要往旧路径保存，避免把刚移走的笔记重新写回原目录。
+    if (movingPathRef.current && path === movingPathRef.current) {
+      return
+    }
+    if (isExternalMarkdownPath(path) && editor) {
+      const body = editor.getMarkdown()
+      searchTextRef.current[path] = searchTextFor(path, body)
+      try {
+        await writeExternalBody(path, body)
+        dirtyRef.current = false
+        if (!silent) message.success('已保存到文件')
+      } catch (error) {
+        message.error(`保存文件失败：${String(error)}`)
+      }
+      return
+    }
+    if (notebookRoot && editor) {
+      const plain = isPlainTextPath(path)
+      const body = plain ? plainTextRef.current : editor.getMarkdown()
+      if (!plain) {
+        const sources = editorImageSources(editor)
+        const signature = sources.slice().sort().join('\n')
+        const refsKey = `${notebookRoot}::${path}`
+        if (imageRefsSignatureRef.current[refsKey] !== signature) {
+          void updateImageReferences(notebookRoot, path, sources)
+            .then(() => {
+              imageRefsSignatureRef.current[refsKey] = signature
+            })
+            .catch((error) => {
+              console.warn('更新图片索引失败：', error)
+            })
+        }
+      }
+      let raw = body
+      if (!plain) {
+        const item = items.find((candidate) => candidate.path === path)
+        const frontmatter = {
+          ...(frontmatterRef.current[path] ?? {}),
+          title: item?.title ?? path.split('/').pop()?.replace(/\.[^.]+$/, '') ?? '未命名',
+        }
+        frontmatterRef.current[path] = frontmatter
+        raw = joinFrontmatter(frontmatter, body)
+      }
+      searchTextRef.current[path] = searchTextFor(path, body)
+      // 保存前比对磁盘 mtime：期间被 Syncthing 等外部程序改过就停下来问用户
+      const expectedMtime = fileMtimeRef.current[path]
+      const diskMtime = await readNoteModified(notebookRoot, path).catch(() => 0)
+      if (expectedMtime && diskMtime && diskMtime !== expectedMtime) {
+        if (autosaveTimerRef.current) {
+          window.clearTimeout(autosaveTimerRef.current)
+          autosaveTimerRef.current = null
+        }
+        conflictPathRef.current = path
+        setSaveConflict({ path, body: raw, diskMtime })
+        return
+      }
+      try {
+        await writeNote(notebookRoot, path, raw)
+        const afterMtime = await readNoteModified(notebookRoot, path).catch(() => 0)
+        if (afterMtime) fileMtimeRef.current[path] = afterMtime
+        if (plain) plainDirtyRef.current = false
+        else dirtyRef.current = false
+        const modified = instantString(Date.now())
+        const nextItems = items.map((item) =>
+          item.path === path ? { ...item, modified } : item,
+        )
+        setItems(nextItems)
+        // 手动保存顺便把 meta.yaml 落盘；自动保存只更新内存
+        syncMetaFromItems(nextItems, !silent)
+        if (!silent) message.success('已保存到笔记区')
+      } catch (error) {
+        message.error(`保存失败：${String(error)}`)
+      }
+      return
+    }
+    if (!silent) message.success('还没有打开笔记区，内容只保存在内存里')
+  }
+  saveCurrentRef.current = saveCurrent
+
+  /** 用磁盘上的版本替换编辑器内容。 */
+  const applyDiskVersion = async (root: string, path: string) => {
+    const raw = await readNote(root, path)
+    const plain = isPlainTextPath(path)
+    const parsed = plain ? null : splitFrontmatter(raw)
+    const body = plain ? raw : parsed!.body
+    notesRef.current[path] = body
+    if (plain) {
+      frontmatterRef.current[path] = {}
+      plainTextRef.current = body
+      setPlainText(body)
+      setPlainSelection(0)
+    } else {
+      frontmatterRef.current[path] = parsed!.data
+      if (editorRef.current) loadMarkdownContent(editorRef.current, body)
+    }
+    searchTextRef.current[path] = searchTextFor(path, body)
+    const mtime = await readNoteModified(root, path).catch(() => 0)
+    if (mtime) fileMtimeRef.current[path] = mtime
+    dirtyRef.current = false
+    plainDirtyRef.current = false
+  }
+
+  const resolveConflictOverwrite = async () => {
+    const info = saveConflict
+    if (!info) return
+    const root = notebookRootRef.current
+    conflictPathRef.current = ''
+    setSaveConflict(null)
+    if (!root) return
+    try {
+      await writeNote(root, info.path, info.body)
+      const mtime = await readNoteModified(root, info.path).catch(() => 0)
+      if (mtime) fileMtimeRef.current[info.path] = mtime
+      dirtyRef.current = false
+      plainDirtyRef.current = false
+      const modified = instantString(Date.now())
+      const nextItems = items.map((item) =>
+        item.path === info.path ? { ...item, modified } : item,
+      )
+      setItems(nextItems)
+      syncMetaFromItems(nextItems)
+      message.success('已用当前内容覆盖磁盘文件')
+    } catch (error) {
+      message.error(`覆盖失败：${String(error)}`)
+    }
+  }
+
+  const resolveConflictReload = async () => {
+    const info = saveConflict
+    if (!info) return
+    const root = notebookRootRef.current
+    conflictPathRef.current = ''
+    setSaveConflict(null)
+    if (!root) return
+    try {
+      await applyDiskVersion(root, info.path)
+      message.info('已加载磁盘上的新版本')
+    } catch (error) {
+      message.error(`加载磁盘版本失败：${String(error)}`)
+    }
+  }
+
+  const resolveConflictSaveCopy = async () => {
+    const info = saveConflict
+    if (!info) return
+    const root = notebookRootRef.current
+    conflictPathRef.current = ''
+    setSaveConflict(null)
+    if (!root) return
+    try {
+      const slash = info.path.lastIndexOf('/')
+      const dir = slash >= 0 ? info.path.slice(0, slash) : ''
+      const name = slash >= 0 ? info.path.slice(slash + 1) : info.path
+      const dot = name.lastIndexOf('.')
+      const base = dot > 0 ? name.slice(0, dot) : name
+      const ext = dot > 0 ? name.slice(dot) : '.md'
+      const stamp = instantString(Date.now())
+        .slice(0, 19)
+        .replace('T', ' ')
+        .replace(/:/g, '-')
+      const copyName = `${base}（冲突 ${stamp}）${ext}`
+      const copyPath = dir ? `${dir}/${copyName}` : copyName
+      await writeNote(root, copyPath, info.body)
+      const now = instantString(Date.now())
+      const item: WorkspaceItem = {
+        path: copyPath,
+        kind: 'note',
+        title: `${base}（冲突 ${stamp}）`,
+        created: now,
+        modified: now,
+        body: '',
+      }
+      const nextItems = [...items, item]
+      notesRef.current[copyPath] = ''
+      searchTextRef.current[copyPath] = searchTextFor(copyPath, '')
+      setItems(nextItems)
+      syncMetaFromItems(nextItems)
+      // 当前标签加载磁盘上的新版本，我的内容留在副本里
+      await applyDiskVersion(root, info.path)
+      message.success(`已把我的版本另存为 ${copyName}，当前笔记加载磁盘版本`)
+    } catch (error) {
+      message.error(`另存冲突副本失败：${String(error)}`)
+    }
+  }
+
+  // TXT 没有 ProseMirror 事务，这里仍用 plainText 变化做防抖自动保存。
+  // Markdown 的自动保存在 onUpdate 里按 900ms 防抖触发。
+  useEffect(() => {
+    if (!notebookRoot || !activePath || !isPlainTextPath(activePath)) return
+    const timer = window.setTimeout(() => {
+      // 只有真的改过才写盘：切换标签时 plainText 也会变，但那不是编辑
+      if (plainDirtyRef.current) void saveCurrentRef.current(true)
+    }, 900)
+    return () => window.clearTimeout(timer)
+  }, [notebookRoot, activePath, plainText])
+
+  // 卸载时清掉挂着的防抖/动画帧。
+  useEffect(
+    () => () => {
+      if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current)
+      if (previewFrameRef.current) window.cancelAnimationFrame(previewFrameRef.current)
+    },
+    [],
+  )
+
+  // meta.yaml 的低频自动保存：自动保存只改内存，这里每 3 小时把待写改动落盘一次，
+  // 远端同步（Syncthing）不用一直等手动保存。
+  useEffect(() => {
+    if (!notebookRoot) return
+    const timer = window.setInterval(() => {
+      if (!metaDirtyRef.current) return
+      const root = notebookRootRef.current
+      if (!root) return
+      void saveNotebookMeta(root, metaRef.current)
+        .then(() => {
+          metaDirtyRef.current = false
+        })
+        .catch(() => undefined)
+    }, META_AUTOSAVE_INTERVAL)
+    return () => window.clearInterval(timer)
+  }, [notebookRoot, META_AUTOSAVE_INTERVAL])
+
+  // 关闭应用前尽力把 meta.yaml 的待写改动落盘一次。
+  useEffect(
+    () => () => {
+      if (!metaDirtyRef.current || !notebookRootRef.current) return
+      void saveNotebookMeta(notebookRootRef.current, metaRef.current).catch(() => undefined)
+    },
+    [],
+  )
+
+  // 窗口失焦/切到后台时兜底保存当前笔记（只写正文），避免关窗口前最后一段输入丢失。
+  useEffect(() => {
+    const flush = () => {
+      if (!dirtyRef.current && !plainDirtyRef.current) return
+      void saveCurrentRef.current(true)
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flush()
+    }
+    window.addEventListener('blur', flush)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('blur', flush)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [])
+
+  const insertMath = (kind: 'inline' | 'block') => {
+    if (!editor) return
+    editor
+      .chain()
+      .focus()
+      .insertContent({
+        type: kind === 'inline' ? 'inlineMath' : 'blockMath',
+        attrs: { latex: '' },
+      })
+      .run()
+  }
+
+  const insertImage = async () => {
+    const target = editorRef.current
+    if (!target) return
+    if (isExternalMarkdownPath(activeRef.current)) {
+      message.info('独立文件暂不支持插入图片，已有图片会正常显示')
+      return
+    }
+    const root = notebookRootRef.current
+    const notePath = activeRef.current
+    try {
+      if (root && notePath && isTauriRuntime()) {
+        const saved = await pickNotebookImage(root, notePath)
+        // 文件对话框期间切换了笔记就不再插入，避免相对路径指向错误目录。
+        if (!saved || activeRef.current !== notePath) return
+        target
+          .chain()
+          .focus()
+          .insertContent({ type: 'image', attrs: { src: saved.path, alt: '' } })
+          .run()
+        return
+      }
+      const file = await pickImageFileInBrowser()
+      if (file) await imageHandlerRef.current([file])
+    } catch (error) {
+      message.error(`插入图片失败：${String((error as Error)?.message ?? error)}`)
+    }
+  }
+
+  const copyImageFromMenu = async (src: string) => {
+    const root = notebookRootRef.current
+    const notePath = activeRef.current
+    if (!root || !notePath) {
+      message.info('复制图片需要在桌面端使用')
+      return
+    }
+    try {
+      await copyNotebookImage(root, notePath, src)
+      message.success('已复制图片')
+    } catch (error) {
+      message.error(String((error as Error)?.message ?? error))
+    }
+  }
+
+  const openImageRename = (src: string) => {
+    const info = imageNameFromSrc(src)
+    setImageRename({ src, draft: info.name, ext: info.ext })
+  }
+
+  const commitImageRename = async () => {
+    const target = imageRename
+    if (!target || imageRenameBusy) return
+    const root = notebookRootRef.current
+    const notePath = activeRef.current
+    if (!root || !notePath) {
+      message.info('重命名图片需要在桌面端使用')
+      return
+    }
+    setImageRenameBusy(true)
+    try {
+      const result = await renameNotebookImage(
+        root,
+        notePath,
+        target.src,
+        target.draft,
+      )
+      const current = editorRef.current
+      if (current && !current.isDestroyed) {
+        current.commands.command(({ tr, state }) => {
+          state.doc.descendants((node, pos) => {
+            if (node.type.name === 'image' && node.attrs.src === target.src) {
+              tr.setNodeMarkup(pos, undefined, { ...node.attrs, src: result.path })
+            }
+          })
+          return true
+        })
+      }
+      // 其他已打开的笔记在内存里还有旧链接；按索引返回的引用列表同步缓存，
+      // 不扫描磁盘，也不会在下一次切换标签时把旧链接写回去。
+      for (const reference of result.references) {
+        if (reference.note === notePath) continue
+        const cached = notesRef.current[reference.note]
+        if (cached === undefined) continue
+        const next = replaceImageLinkInMarkdown(
+          cached,
+          reference.oldLink,
+          reference.newLink,
+        )
+        if (next !== cached) {
+          notesRef.current[reference.note] = next
+          searchTextRef.current[reference.note] = searchTextFor(reference.note, next)
+        }
+      }
+      setImageRename(null)
+      message.success(`已重命名为 ${result.filename}`)
+    } catch (error) {
+      message.error(String((error as Error)?.message ?? error))
+    } finally {
+      setImageRenameBusy(false)
+    }
+  }
+
+  const requestRename = (path: string) => {
+    if (!path) return
+    renameNonceRef.current += 1
+    setRenameRequest({ path, nonce: renameNonceRef.current })
+  }
+
+  const remapRecord = <Value,>(
+    record: Record<string, Value>,
+    oldPath: string,
+    newPath: string,
+  ): Record<string, Value> => {
+    const next: Record<string, Value> = {}
+    for (const [key, value] of Object.entries(record)) {
+      const mapped =
+        key === oldPath || key.startsWith(`${oldPath}/`)
+          ? `${newPath}${key.slice(oldPath.length)}`
+          : key
+      next[mapped] = value
+    }
+    return next
+  }
+
+  const renameEntry = async (oldPath: string, name: string): Promise<boolean> => {
+    const nextName = name.trim()
+    if (!oldPath || !nextName) return false
+    const oldItem = items.find((candidate) => candidate.path === oldPath)
+    if (!oldItem) return false
+
+    try {
+      let newPath = oldPath
+      let newTitle = oldItem.title
+
+      if (notebookRoot && isTauriRuntime()) {
+        const entry = await renameNotebookEntry(notebookRoot, oldPath, nextName)
+        newPath = entry.path
+        if (oldItem.kind === 'note') {
+          const filename = newPath.split('/').pop() ?? entry.name
+          newTitle = /\.(md|markdown)$/i.test(newPath)
+            ? filename.replace(/\.[^.]+$/, '')
+            : filename
+        } else {
+          newTitle = entry.title
+        }
+      } else {
+        const parent = parentFolder(oldPath)
+        newPath = parent ? `${parent}/${nextName}` : nextName
+        if (newPath === oldPath) return true
+        newTitle = oldItem.kind === 'note' ? nextName.replace(/\.[^.]+$/, '') : nextName
+      }
+
+      const nextItems = items.map((item) => {
+        const mapped =
+          item.path === oldPath || item.path.startsWith(`${oldPath}/`)
+            ? `${newPath}${item.path.slice(oldPath.length)}`
+            : item.path
+        return {
+          ...item,
+          path: mapped,
+          title: item.path === oldPath ? newTitle : item.title,
+          modified: item.path === oldPath ? instantString(Date.now()) : item.modified,
+        }
+      })
+      setItems(nextItems)
+      syncMetaFromItems(nextItems)
+      setTreeExpandedKeys((previous) =>
+        previous.map((key) =>
+          key === oldPath || key.startsWith(`${oldPath}/`)
+            ? `${newPath}${key.slice(oldPath.length)}`
+            : key,
+        ),
+      )
+      setOutlineCollapsed((previous) => {
+        const next: Record<string, string[]> = {}
+        for (const [key, value] of Object.entries(previous)) {
+          const mapped =
+            key === oldPath || key.startsWith(`${oldPath}/`)
+              ? `${newPath}${key.slice(oldPath.length)}`
+              : key
+          next[mapped] = value
+        }
+        return next
+      })
+      notesRef.current = remapRecord(notesRef.current, oldPath, newPath)
+      frontmatterRef.current = remapRecord(frontmatterRef.current, oldPath, newPath)
+      searchTextRef.current = remapRecord(searchTextRef.current, oldPath, newPath)
+      cursorByPathRef.current = remapRecord(cursorByPathRef.current, oldPath, newPath)
+      scrollByPathRef.current = remapRecord(scrollByPathRef.current, oldPath, newPath)
+      if (oldItem.kind === 'note' && notebookRoot && editor) {
+        const targetPlain = isPlainTextPath(newPath)
+        if (!targetPlain) {
+          frontmatterRef.current[newPath] = {
+            ...(frontmatterRef.current[newPath] ?? {}),
+            title: newTitle,
+          }
+        }
+        let body: string | undefined = notesRef.current[newPath]
+        if (body === undefined && oldPath === activeRef.current) {
+          body = isPlainTextPath(oldPath)
+            ? plainTextRef.current
+            : editor.getMarkdown()
+        }
+        if (body === undefined) {
+          try {
+            const raw = await readNote(notebookRoot, newPath)
+            if (targetPlain) {
+              body = raw
+            } else {
+              const parsed = splitFrontmatter(raw)
+              body = parsed.body
+              frontmatterRef.current[newPath] = {
+                ...parsed.data,
+                title: newTitle,
+              }
+            }
+            notesRef.current[newPath] = body
+          } catch {
+            body = undefined
+          }
+        }
+        if (body !== undefined) {
+          notesRef.current[newPath] = body
+          searchTextRef.current[newPath] = searchTextFor(newPath, body)
+          void writeNote(
+            notebookRoot,
+            newPath,
+            targetPlain
+              ? body
+              : joinFrontmatter(frontmatterRef.current[newPath], body),
+          ).catch((error) => {
+            message.error(`重命名后写入标题失败：${String(error)}`)
+          })
+        }
+      }
+      setOpenPaths((previous) =>
+        previous.map((path) =>
+          path === oldPath || path.startsWith(`${oldPath}/`)
+            ? `${newPath}${path.slice(oldPath.length)}`
+            : path,
+        ),
+      )
+      if (activeRef.current === oldPath || activeRef.current.startsWith(`${oldPath}/`)) {
+        const mapped = `${newPath}${activeRef.current.slice(oldPath.length)}`
+        activeRef.current = mapped
+        setActivePath(mapped)
+      }
+      const remapMovedPath = (value: string) =>
+        value === oldPath || value.startsWith(`${oldPath}/`)
+          ? `${newPath}${value.slice(oldPath.length)}`
+          : value
+      updateMoveHistory((history) =>
+        history.map((record) => ({
+          from: remapMovedPath(record.from),
+          to: remapMovedPath(record.to),
+        })),
+      )
+      message.success('已重命名')
+      return true
+    } catch (error) {
+      message.error(`重命名失败：${String(error)}`)
+      return false
+    }
+  }
+
+  const moveEntry = async (
+    path: string,
+    targetFolder: string,
+    options: { recordHistory?: boolean; undo?: boolean } = {},
+  ): Promise<boolean> => {
+    const item = items.find((candidate) => candidate.path === path)
+    if (!item || item.kind !== 'note') return false
+    if (parentFolder(path) === targetFolder) return false
+    const nextPath = nextNotePath(path, targetFolder)
+    if (hasPathConflict(items, path, nextPath)) {
+      message.error('目标文件夹已有同名文件')
+      return false
+    }
+    if (movingPathRef.current) return false
+
+    try {
+      // 移动前先落盘未保存正文，后端改写图片链接时以磁盘内容为准。
+      // 这一步只在拖放结束时执行一次，不在拖拽过程中做任何计算。
+      if (activeRef.current === path && dirtyRef.current) {
+        if (autosaveTimerRef.current) {
+          window.clearTimeout(autosaveTimerRef.current)
+          autosaveTimerRef.current = null
+        }
+        await saveCurrent(true)
+      }
+      if (activeRef.current === path && autosaveTimerRef.current) {
+        window.clearTimeout(autosaveTimerRef.current)
+        autosaveTimerRef.current = null
+      }
+
+      movingPathRef.current = path
+      let finalPath = nextPath
+      let links: MovedNoteLink[] = []
+      if (notebookRoot && isTauriRuntime()) {
+        const result = await moveNotebookEntry(notebookRoot, path, targetFolder)
+        finalPath = result.entry.path
+        links = result.links
+      }
+      const changedLinks = links.filter((link) => link.old !== link.new)
+
+      const nextItems = items.map((candidate) =>
+        candidate.path === path
+          ? { ...candidate, path: finalPath, modified: instantString(Date.now()) }
+          : candidate,
+      )
+      setItems(nextItems)
+      syncMetaFromItems(nextItems)
+      if (targetFolder) {
+        setTreeExpandedKeys((previous) =>
+          previous.includes(targetFolder) ? previous : [...previous, targetFolder],
+        )
+      }
+      setOutlineCollapsed((previous) => {
+        const next: Record<string, string[]> = {}
+        for (const [key, value] of Object.entries(previous)) {
+          next[key === path ? finalPath : key] = value
+        }
+        return next
+      })
+
+      notesRef.current = remapRecord(notesRef.current, path, finalPath)
+      frontmatterRef.current = remapRecord(frontmatterRef.current, path, finalPath)
+      searchTextRef.current = remapRecord(searchTextRef.current, path, finalPath)
+      cursorByPathRef.current = remapRecord(cursorByPathRef.current, path, finalPath)
+      scrollByPathRef.current = remapRecord(scrollByPathRef.current, path, finalPath)
+      if (notebookRoot) {
+        delete imageRefsSignatureRef.current[`${notebookRoot}::${path}`]
+      }
+
+      // 已打开过的笔记在内存里还留着旧相对链接；按后端返回的差异同步缓存，
+      // 下次切换标签/自动保存时不会把旧链接写回新位置。
+      if (changedLinks.length > 0) {
+        const cached = notesRef.current[finalPath]
+        if (cached !== undefined) {
+          let next = cached
+          for (const link of changedLinks) {
+            next = replaceImageLinkInMarkdown(next, link.old, link.new)
+          }
+          if (next !== cached) {
+            notesRef.current[finalPath] = next
+            searchTextRef.current[finalPath] = searchTextFor(finalPath, next)
+          }
+        }
+      }
+
+      setOpenPaths((previous) =>
+        previous.map((candidate) => (candidate === path ? finalPath : candidate)),
+      )
+      if (activeRef.current === path) {
+        activeRef.current = finalPath
+        setActivePath(finalPath)
+        const current = editorRef.current
+        if (current && !current.isDestroyed) {
+          for (const link of changedLinks) {
+            current.commands.command(({ tr, state }) => {
+              state.doc.descendants((node, position) => {
+                if (node.type.name === 'image' && node.attrs.src === link.old) {
+                  tr.setNodeMarkup(position, undefined, {
+                    ...node.attrs,
+                    src: link.new,
+                  })
+                }
+              })
+              return true
+            })
+          }
+        }
+      }
+      if (options.recordHistory !== false) {
+        const record: TreeMoveRecord = { from: path, to: finalPath }
+        const nextHistory = [...moveHistoryRef.current, record].slice(-100)
+        moveHistoryRef.current = nextHistory
+        setMoveHistory(nextHistory)
+      }
+      message.success(
+        options.undo
+          ? '已撤销移动'
+          : `已移动到「${
+              targetFolder ? (targetFolder.split('/').pop() ?? targetFolder) : '笔记区根目录'
+            }」`,
+      )
+      return true
+    } catch (error) {
+      message.error(options.undo ? `撤销移动失败：${String(error)}` : `移动失败：${String(error)}`)
+      return false
+    } finally {
+      movingPathRef.current = ''
+    }
+  }
+
+  const undoMove = async () => {
+    const record = moveHistoryRef.current[moveHistoryRef.current.length - 1]
+    if (!record || movingPathRef.current) return
+    const item = items.find((candidate) => candidate.path === record.to)
+    if (!item || item.kind !== 'note') {
+      const nextHistory = moveHistoryRef.current.slice(0, -1)
+      moveHistoryRef.current = nextHistory
+      setMoveHistory(nextHistory)
+      message.error('无法撤销移动：文件已被移动、重命名或删除')
+      return
+    }
+    const ok = await moveEntry(record.to, parentFolder(record.from), {
+      recordHistory: false,
+      undo: true,
+    })
+    if (!ok) return
+    const nextHistory = moveHistoryRef.current.slice(0, -1)
+    moveHistoryRef.current = nextHistory
+    setMoveHistory(nextHistory)
+  }
+
+  const updateMoveHistory = (updater: (history: TreeMoveRecord[]) => TreeMoveRecord[]) => {
+    const next = updater(moveHistoryRef.current)
+    moveHistoryRef.current = next
+    setMoveHistory(next)
+  }
+
+  const deleteEntry = (path: string) => {
+    const item = items.find((candidate) => candidate.path === path)
+    if (!item) return
+    Modal.confirm({
+      title: item.kind === 'folder' ? '删除文件夹？' : '删除文件？',
+      content:
+        item.kind === 'folder'
+          ? `文件夹「${item.title}」及其中的内容会移动到系统回收站。`
+          : `文件「${item.title}」会移动到系统回收站。`,
+      okText: '删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        deletingPathRef.current = path
+        try {
+          if (notebookRoot && isTauriRuntime()) {
+            await deleteNotebookEntry(notebookRoot, path)
+          }
+
+          const removed = (candidate: string) =>
+            candidate === path || candidate.startsWith(`${path}/`)
+          const nextItems = items.filter((candidate) => !removed(candidate.path))
+          const nextOpenPaths = openPaths.filter((candidate) => !removed(candidate))
+          const wasActive = removed(activeRef.current)
+          const nextActive =
+            nextOpenPaths.find((path) => !isExternalMarkdownPath(path)) ??
+            nextItems.find((candidate) => candidate.kind === 'note')?.path ??
+            nextOpenPaths.find((path) => isExternalMarkdownPath(path)) ??
+            ''
+
+          const withoutRemoved = <Value,>(record: Record<string, Value>) =>
+            Object.fromEntries(
+              Object.entries(record).filter(([key]) => !removed(key)),
+            ) as Record<string, Value>
+
+          notesRef.current = withoutRemoved(notesRef.current)
+          frontmatterRef.current = withoutRemoved(frontmatterRef.current)
+          searchTextRef.current = withoutRemoved(searchTextRef.current)
+          cursorByPathRef.current = withoutRemoved(cursorByPathRef.current)
+          scrollByPathRef.current = withoutRemoved(scrollByPathRef.current)
+
+          setItems(nextItems)
+          syncMetaFromItems(nextItems)
+          setTreeExpandedKeys((previous) =>
+            previous.filter((key) => !removed(key)),
+          )
+          setOutlineCollapsed((previous) => {
+            const next: Record<string, string[]> = {}
+            for (const [key, value] of Object.entries(previous)) {
+              if (!removed(key)) next[key] = value
+            }
+            return next
+          })
+          setOpenPaths(nextOpenPaths)
+
+          if (wasActive) {
+            activeRef.current = ''
+            if (nextActive) {
+              if (isExternalMarkdownPath(nextActive)) switchTo(nextActive)
+              else await openNote(nextActive)
+            } else {
+              setActivePath('')
+              setOpenPaths([])
+              if (editor) clearEditorContent(editor)
+              setPreview('')
+            }
+          }
+          updateMoveHistory((history) =>
+            history.filter(
+              (record) =>
+                !(record.from === path || record.from.startsWith(`${path}/`)) &&
+                !(record.to === path || record.to.startsWith(`${path}/`)),
+            ),
+          )
+          message.success('已移动到系统回收站')
+        } catch (error) {
+          message.error(`删除失败：${String(error)}`)
+        } finally {
+          deletingPathRef.current = ''
+        }
+      },
+    })
+  }
+
+  const refreshNotebook = async () => {
+    if (!notebookRoot) {
+      message.info('当前没有打开真实笔记区')
+      return
+    }
+    try {
+      const data = await scanNotebook(notebookRoot)
+      const loadedMeta = await loadNotebookMeta(notebookRoot)
+      const merged = notebookItemsWithMeta(data, loadedMeta)
+      const mapped = merged.items
+      metaRef.current = merged.meta
+      void saveNotebookMeta(notebookRoot, merged.meta).catch((error) => {
+        message.error(`保存 meta.yaml 失败：${String(error)}`)
+      })
+      const notePaths = new Set(
+        mapped.filter((item) => item.kind === 'note').map((item) => item.path),
+      )
+      const folderPaths = new Set(
+        mapped.filter((item) => item.kind === 'folder').map((item) => item.path),
+      )
+      setTreeExpandedKeys((previous) =>
+        previous.filter((path) => folderPaths.has(path)),
+      )
+      setOutlineCollapsed((previous) => {
+        const next: Record<string, string[]> = {}
+        for (const [path, value] of Object.entries(previous)) {
+          if (notePaths.has(path) || isExternalMarkdownPath(path)) next[path] = value
+        }
+        return next
+      })
+      setItems(mapped)
+
+      const prune = <Value,>(record: Record<string, Value>) =>
+        Object.fromEntries(
+          Object.entries(record).filter(
+            ([path]) => notePaths.has(path) || isExternalMarkdownPath(path),
+          ),
+        ) as Record<string, Value>
+      notesRef.current = prune(notesRef.current)
+      frontmatterRef.current = prune(frontmatterRef.current)
+      searchTextRef.current = prune(searchTextRef.current)
+      cursorByPathRef.current = prune(cursorByPathRef.current)
+      scrollByPathRef.current = prune(scrollByPathRef.current)
+
+      const nextOpenPaths = openPaths.filter(
+        (path) => notePaths.has(path) || isExternalMarkdownPath(path),
+      )
+      const current = activeRef.current
+      if (!isExternalMarkdownPath(current) && !notePaths.has(current)) {
+        const nextActive =
+          nextOpenPaths.find((path) => !isExternalMarkdownPath(path)) ??
+          mapped.find((item) => item.kind === 'note')?.path ??
+          ''
+        const externalActive = nextOpenPaths.find((path) =>
+          isExternalMarkdownPath(path),
+        )
+        activeRef.current = ''
+        setOpenPaths(nextOpenPaths)
+        if (nextActive) {
+          await openNote(nextActive)
+        } else if (externalActive) {
+          switchTo(externalActive)
+        } else {
+          setActivePath('')
+          setOpenPaths(nextOpenPaths)
+          if (editor) clearEditorContent(editor)
+          setPreview('')
+        }
+      } else {
+        setOpenPaths(nextOpenPaths.includes(current) ? nextOpenPaths : [current, ...nextOpenPaths])
+      }
+
+      const missing = data.entries.filter(
+        (entry) => entry.kind === 'note' && notesRef.current[entry.path] === undefined,
+      )
+      void (async () => {
+        for (let index = 0; index < missing.length; index += 8) {
+          await Promise.all(
+            missing.slice(index, index + 8).map(async (entry) => {
+              try {
+                const raw = await readNote(data.root, entry.path)
+                const parsed = splitFrontmatter(raw)
+                notesRef.current[entry.path] = parsed.body
+                frontmatterRef.current[entry.path] = parsed.data
+                searchTextRef.current[entry.path] = searchTextFor(entry.path, parsed.body)
+              } catch {
+                // 单个文件读取失败不影响刷新
+              }
+            }),
+          )
+          await new Promise((resolve) => window.setTimeout(resolve, 0))
+        }
+      })()
+      message.success(`已刷新，共 ${mapped.length} 个文件/文件夹`)
+    } catch (error) {
+      message.error(`刷新失败：${String(error)}`)
+    }
+  }
+
+  itemsRef.current = items
+
+  const getSearchText = useCallback(
+    (path: string) => searchTextRef.current[path],
+    [],
+  )
+
+  // 透明度直接作用在 body 上：antd 的 Modal/message 也挂在 body 下，会一起变透明。
+  // 用 layout effect，切标签/加载 settings 后不会先闪一帧全不透明。
+  useLayoutEffect(() => {
+    document.body.style.opacity = String(settings.windowOpacity)
+  }, [settings.windowOpacity])
+
+  const changeSettings = (patch: Partial<AppSettings>) => {
+    if (patch.defaultTreeCollapsed !== undefined) {
+      setTreeExpandedKeys(
+        patch.defaultTreeCollapsed
+          ? []
+          : items
+              .filter((item) => item.kind === 'folder')
+              .map((item) => item.path),
+      )
+    }
+    if (patch.defaultOutlineCollapsed !== undefined) {
+      setOutlineCollapsed({})
+    }
+    setSettings((previous) => {
+      const next = normalizeSettings({ ...previous, ...patch })
+      settingsRef.current = next
+      if (notebookRoot) {
+        void saveNotebookSettings(notebookRoot, next).catch((error) => {
+          message.error(`保存 settings.json 失败：${String(error)}`)
+        })
+      } else {
+        saveSettings(next)
+      }
+      return next
+    })
+  }
+
+  const activeParentFolder = () =>
+    isExternalMarkdownPath(activeRef.current) ? '' : parentFolder(activeRef.current)
+  const actions: Record<ShortcutAction, () => void> = {
+    newNote: () => createNote(activeParentFolder()),
+    newFolder: () => createFolder(activeParentFolder()),
+    save: saveCurrent,
+    saveAs: () => saveAsMarkdown(activeRef.current),
+    closeTab: () => closeTab(activeRef.current),
+    togglePreview: () => {
+      if (isPlainTextPath(activeRef.current)) {
+        message.info('TXT 纯文本没有 Markdown 输出预览')
+        return
+      }
+      const next = !showPreview
+      setShowPreview(next)
+      if (next && editor) setPreview(editor.getMarkdown())
+    },
+    toggleOutline: () => setOutlineVisible((value) => !value),
+    openSettings: () => setSettingsOpen(true),
+    focusBody: () => {
+      if (isPlainTextPath(activeRef.current)) {
+        plainTextareaRef.current?.focus()
+      } else {
+        editor?.chain().focus().run()
+      }
+    },
+    renameFile: () => requestRename(activeRef.current),
+    applyTextColor: () => {
+      if (editor) applyEditorTextColor(editor, settings.defaultTextColor)
+    },
+    applyHighlight: () => {
+      if (editor) applyHighlightColor(editor, settings.defaultHighlightColor)
+    },
+    clearFormatting: () => {
+      if (editor) clearEditorFormatting(editor)
+    },
+    paragraph: () => editor?.chain().focus().setParagraph().run(),
+    heading1: () => editor?.chain().focus().setHeading({ level: 1 }).run(),
+    heading2: () => editor?.chain().focus().setHeading({ level: 2 }).run(),
+    heading3: () => editor?.chain().focus().setHeading({ level: 3 }).run(),
+    heading4: () => editor?.chain().focus().setHeading({ level: 4 }).run(),
+    heading5: () => editor?.chain().focus().setHeading({ level: 5 }).run(),
+    heading6: () => editor?.chain().focus().setHeading({ level: 6 }).run(),
+    insertInlineMath: () => insertMath('inline'),
+    insertBlockMath: () => insertMath('block'),
+    findInFile: () => setFindOpen(true),
+    openGlobalSearch: () => setGlobalSearchOpen(true),
+  }
+  const actionsRef = useRef(actions)
+  actionsRef.current = actions
+
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      for (const definition of SHORTCUT_DEFINITIONS) {
+        if (shortcutsEqual(event, settings.shortcuts[definition.id])) {
+          event.preventDefault()
+          actionsRef.current[definition.id]()
+          return
+        }
+      }
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [settings.shortcuts])
+
+  const visibleTreeItems = useMemo(
+    () => filterTreeItems(items, settings),
+    [items, settings.showNonMarkdownFiles, settings.showTxtFiles],
+  )
+  const treeData = useMemo(
+    () => buildTree(visibleTreeItems, sortKey, sortOrder),
+    [visibleTreeItems, sortKey, sortOrder],
+  )
+  const editorStyle = {
+    '--heading-gap-top': `${settings.headingGapTop}px`,
+    '--heading-gap-bottom': `${settings.headingGapBottom}px`,
+    '--h1-color': settings.headingColors[0],
+    '--h2-color': settings.headingColors[1],
+    '--h3-color': settings.headingColors[2],
+    '--h4-color': settings.headingColors[3],
+    '--h5-color': settings.headingColors[4],
+    '--h6-color': settings.headingColors[5],
+  } as CSSProperties
+  // 标签标题的宽度上限以「字」为单位传给 CSS（1em = 1 个全角字）
+  const tabsStyle = {
+    '--tab-max-chars': settings.tabMaxChars,
+  } as CSSProperties
+  const activeIsPlain = isPlainTextPath(activePath)
+  const titleForPath = (path: string) => {
+    if (isExternalMarkdownPath(path)) {
+      return (
+        externalTitleRef.current[path] ??
+        path.replace(/\\/g, '/').split('/').pop() ??
+        path
+      )
+    }
+    return items.find((candidate) => candidate.path === path)?.title ?? path
+  }
+  const changePlainFromFind = (
+    value: string,
+    selectionStart: number,
+    selectionEnd: number,
+  ) => {
+    plainDirtyRef.current = true
+    plainTextRef.current = value
+    setPlainText(value)
+    setPlainSelection(selectionStart)
+    const path = activeRef.current
+    if (path) {
+      notesRef.current[path] = value
+      searchTextRef.current[path] = searchTextFor(path, value)
+      cursorByPathRef.current[path] = selectionStart
+    }
+    window.requestAnimationFrame(() => {
+      const textarea = plainTextareaRef.current
+      if (!textarea) return
+      textarea.focus()
+      textarea.setSelectionRange(selectionStart, selectionEnd)
+    })
+  }
+
+  const plainStats = useMemo(() => {
+    const before = plainText.slice(0, plainSelection)
+    const line = before.split('\n').length
+    const column = plainSelection - before.lastIndexOf('\n')
+    return {
+      charCount: plainText.length,
+      line,
+      column,
+      totalLines: plainText ? plainText.split('\n').length : 1,
+    }
+  }, [plainText, plainSelection])
+
+  return (
+    <ConfigProvider
+      locale={zhCN}
+      theme={{
+        token: {
+          colorPrimary: '#2f6fed',
+          borderRadius: 6,
+          motion: false,
+          fontFamily:
+            '"Noto Sans SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif',
+        },
+      }}
+    >
+      <div className="app">
+        <header
+          className={`app-header ${settings.showAppHeader ? '' : 'app-header-minimal'}`}
+          data-tauri-drag-region="deep"
+        >
+          {settings.showAppHeader ? (
+            <>
+              <Dropdown
+                trigger={['click']}
+                menu={{
+                  items: [
+                    { key: 'new', label: '新建笔记区' },
+                    { key: 'open', label: '打开笔记区' },
+                    { key: 'open-file', label: '打开 Markdown 文件…' },
+                    { type: 'divider' },
+                    { key: 'close', label: '关闭' },
+                  ],
+                  onClick: ({ key }) => {
+                    if (key === 'new') {
+                      setNewNotebookOpen(true)
+                    } else if (key === 'open') {
+                      void handleOpenNotebook()
+                    } else if (key === 'open-file') {
+                      void handleOpenExternalFile()
+                    } else if (key === 'close') {
+                      closeClient()
+                    }
+                  },
+                }}
+              >
+                <button type="button" className="brand" title="笔记区">
+                  <img
+                    className="brand-icon"
+                    src={appIcon}
+                    alt=""
+                    draggable={false}
+                  />
+                  mdynote {notebookName && <span>{notebookName}</span>}
+                </button>
+              </Dropdown>
+              <div className="header-spacer" />
+              <div className="header-note">所见即所得的MD编辑器</div>
+            </>
+          ) : (
+            <div className="header-spacer" />
+          )}
+          <WindowControls />
+        </header>
+
+        <div className="app-body">
+          <aside
+            className={`sidebar ${sidebarResize.width < 190 ? 'compact' : ''}`}
+            style={{ width: sidebarResize.width }}
+          >
+            <Sidebar
+              key={notebookRoot || 'mock'}
+              expandedKeys={treeExpandedKeys}
+              onExpandedKeysChange={setTreeExpandedKeys}
+              treeData={treeData}
+              items={visibleTreeItems}
+              activePath={activePath}
+              sortKey={sortKey}
+              sortOrder={sortOrder}
+              onSortKeyChange={setSortKey}
+              onSortOrderToggle={() =>
+                setSortOrder((previous) => (previous === 'asc' ? 'desc' : 'asc'))
+              }
+              onOpen={openNote}
+              onGlobalSearch={() => setGlobalSearchOpen(true)}
+              onNewNote={createNote}
+              onNewFolder={createFolder}
+              onSaveAs={saveAsMarkdown}
+              onReveal={revealInFileSystem}
+              renameRequest={renameRequest}
+              onRenameEntry={renameEntry}
+              onDelete={deleteEntry}
+              onMoveNote={moveEntry}
+              canUndoMove={moveHistory.length > 0}
+              onUndoMove={() => void undoMove()}
+              onRefresh={refreshNotebook}
+            />
+          </aside>
+
+          <div
+            className="resize-handle"
+            title="拖动调整文件目录宽度"
+            onPointerDown={sidebarResize.onPointerDown}
+          />
+
+          <main className="workspace">
+            <div className="workspace-topbar">
+              <div
+                className={`tabs tabs-${settings.tabMode}`}
+                style={tabsStyle}
+              >
+                {openPaths.map((path) => {
+                  return (
+                    <div
+                      key={path}
+                      data-tab-path={path}
+                      className={`tab ${path === activePath ? 'active' : ''} ${
+                        draggedTab === path ? 'dragging' : ''
+                      } ${
+                        dropTarget?.path === path ? `drop-${dropTarget.side}` : ''
+                      }`}
+                      onClick={(event) => {
+                        if (suppressTabClickRef.current) {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          return
+                        }
+                        openNote(path)
+                      }}
+                      onPointerDown={(event) => {
+                        if (event.button !== 0) return
+                        const target = event.target as HTMLElement
+                        if (target.closest('.tab-close')) return
+                        pointerDragRef.current = {
+                          path,
+                          startX: event.clientX,
+                          startY: event.clientY,
+                          active: false,
+                        }
+                      }}
+                      title={isExternalMarkdownPath(path) ? path : '拖动排序'}
+                    >
+                      <FileTextOutlined />
+                      <span className="tab-title">{titleForPath(path)}</span>
+                      <button
+                        className="tab-close"
+                        draggable={false}
+                        onMouseDown={(event) => event.stopPropagation()}
+                        title="关闭"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          closeTab(path)
+                        }}
+                      >
+                        <CloseOutlined />
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+              {activePath && !activeIsPlain && (
+                <Button
+                  size="small"
+                  type="text"
+                  icon={showPreview ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+                  title={showPreview ? '隐藏 Markdown 输出' : '查看 Markdown 输出'}
+                  onClick={() => setShowPreview((value) => !value)}
+                />
+              )}
+              <Button
+                size="small"
+                type="text"
+                icon={<SettingOutlined />}
+                title="设置"
+                onClick={() => setSettingsOpen(true)}
+              />
+            </div>
+
+            {!activePath ? (
+              <div className="editor-empty">
+                <div className="editor-empty-title">没有打开的标签</div>
+                <div className="editor-empty-hint">
+                  在左侧文件目录中点击一篇笔记打开
+                </div>
+              </div>
+            ) : editor ? (
+              <>
+                {!activeIsPlain && (
+                  <Toolbar
+                    editor={editor}
+                    settings={settings}
+                    onDefaultsChange={changeSettings}
+                    onInsertMath={insertMath}
+                    onInsertImage={() => void insertImage()}
+                  />
+                )}
+                <FindBar
+                  key={activeIsPlain ? 'plain-find' : 'markdown-find'}
+                  editor={editor}
+                  open={findOpen}
+                  onClose={() => setFindOpen(false)}
+                  mode={activeIsPlain ? 'plain' : 'markdown'}
+                  plainValue={plainText}
+                  plainTextareaRef={plainTextareaRef}
+                  onPlainChange={changePlainFromFind}
+                />
+                {(isTauriRuntime() || FORCE_WELCOME) && !notebookRoot && (
+                  <div className="notebook-guide">
+                    <span className="notebook-guide-text">
+                      还没有打开笔记区——在这里新建的笔记和所有修改都不会保存
+                    </span>
+                    <button
+                      type="button"
+                      className="notebook-guide-btn primary"
+                      onClick={() => void handleOpenNotebook()}
+                    >
+                      打开笔记区
+                    </button>
+                    <button
+                      type="button"
+                      className="notebook-guide-btn"
+                      onClick={() => setNewNotebookOpen(true)}
+                    >
+                      新建笔记区
+                    </button>
+                  </div>
+                )}
+                <div
+                  className={`editor-scroll ${activeIsPlain ? 'plain-editor-scroll' : ''}`}
+                  ref={scrollRef}
+                  style={activeIsPlain ? undefined : editorStyle}
+                >
+                  {activeIsPlain ? (
+                    <div className="paper plain-paper">
+                      <textarea
+                        ref={plainTextareaRef}
+                        className="plain-textarea"
+                        value={plainText}
+                        spellCheck={false}
+                        placeholder="纯文本文件"
+                        onChange={(event) => {
+                          const value = event.target.value
+                          plainDirtyRef.current = true
+                          plainTextRef.current = value
+                          setPlainText(value)
+                          setPlainSelection(event.target.selectionStart)
+                          const path = activeRef.current
+                          if (path) {
+                            notesRef.current[path] = value
+                            searchTextRef.current[path] = searchTextFor(path, value)
+                            cursorByPathRef.current[path] = event.target.selectionStart
+                          }
+                        }}
+                        onSelect={(event) => {
+                          const position = event.currentTarget.selectionStart
+                          setPlainSelection(position)
+                          if (activeRef.current) {
+                            cursorByPathRef.current[activeRef.current] = position
+                          }
+                        }}
+                      />
+                    </div>
+                  ) : (
+                    <>
+                      <div className="paper">
+                        <EditorContent editor={editor} />
+                      </div>
+                      <TableOverlay editor={editor} scrollRef={scrollRef} />
+                    </>
+                  )}
+                </div>
+                {!activeIsPlain && showPreview && (
+                  <div className="md-preview-wrap">
+                    <div className="md-preview-title">
+                      Markdown 输出（保存时写进 .md 的内容）
+                    </div>
+                    <pre className="md-preview">{preview}</pre>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="loading">编辑器加载中…</div>
+            )}
+          </main>
+
+          {editor && activePath && !activeIsPlain && outlineVisible && (
+            <div
+              className="resize-handle"
+              title="拖动调整大纲宽度"
+              onPointerDown={outlineResize.onPointerDown}
+            />
+          )}
+
+          {editor && activePath && !activeIsPlain && (
+            <Outline
+              key={`${notebookRoot || 'mock'}::${activePath || 'empty'}`}
+              editor={editor}
+              headings={
+                outlineHeadings.path === activePath
+                  ? outlineHeadings.headings
+                  : []
+              }
+              activePos={
+                outlineArmed ? cursorState?.activeHeading?.pos ?? null : null
+              }
+              activeColor={settings.outlineActiveColor}
+              notePath={activePath}
+              collapsedKeys={outlineCollapsed[activePath]}
+              defaultCollapsed={settings.defaultOutlineCollapsed}
+              onCollapsedChange={(keys) =>
+                setOutlineCollapsed((previous) => ({
+                  ...previous,
+                  [activePath]: keys,
+                }))
+              }
+              width={outlineResize.width}
+              visible={outlineVisible}
+              onToggle={() => setOutlineVisible((value) => !value)}
+            />
+          )}
+        </div>
+
+        <StatusBar
+          charCount={activeIsPlain ? plainStats.charCount : cursorState?.charCount ?? 0}
+          line={activeIsPlain ? plainStats.line : cursorState?.line ?? 1}
+          column={activeIsPlain ? plainStats.column : cursorState?.column ?? 1}
+          totalLines={
+            activeIsPlain ? plainStats.totalLines : cursorState?.totalLines ?? 1
+          }
+          hint={
+            !activePath
+              ? '没有打开的标签'
+              : notebookRoot
+                ? undefined
+                : '未打开笔记区'
+          }
+        />
+
+        <Modal
+          open={newNotebookOpen}
+          title="新建笔记区"
+          okText="选择位置并创建"
+          cancelText="取消"
+          confirmLoading={notebookBusy}
+          onOk={() => {
+            void handleCreateNotebook()
+          }}
+          onCancel={() => setNewNotebookOpen(false)}
+        >
+          <Input
+            autoFocus
+            value={newNotebookName}
+            placeholder="笔记区名称，例如：我的笔记"
+            onChange={(event) => setNewNotebookName(event.target.value)}
+            onPressEnter={() => {
+              void handleCreateNotebook()
+            }}
+          />
+          <div className="setting-desc" style={{ marginTop: 8 }}>
+            下一步选择父目录，mdynote 会在其中新建同名文件夹作为笔记区。
+          </div>
+        </Modal>
+
+        <Modal
+          open={Boolean(imageRename)}
+          title="重命名图片"
+          okText="确定"
+          cancelText="取消"
+          confirmLoading={imageRenameBusy}
+          onOk={() => {
+            void commitImageRename()
+          }}
+          onCancel={() => setImageRename(null)}
+        >
+          <Input
+            autoFocus
+            value={imageRename?.draft ?? ''}
+            placeholder="图片文件名"
+            onChange={(event) => {
+              const value = event.target.value
+              setImageRename((previous) =>
+                previous ? { ...previous, draft: value } : previous,
+              )
+            }}
+            onPressEnter={() => {
+              void commitImageRename()
+            }}
+          />
+          <div className="setting-desc" style={{ marginTop: 8 }}>
+            扩展名保持不变：.{imageRename?.ext || 'png'}
+          </div>
+        </Modal>
+
+        <Modal
+          open={Boolean(saveConflict)}
+          title="磁盘上的笔记已被外部修改"
+          closable={false}
+          maskClosable={false}
+          keyboard={false}
+          footer={[
+            <Button key="copy" onClick={() => void resolveConflictSaveCopy()}>
+              另存为冲突副本
+            </Button>,
+            <Button key="reload" onClick={() => void resolveConflictReload()}>
+              加载磁盘版本
+            </Button>,
+            <Button
+              key="overwrite"
+              type="primary"
+              danger
+              onClick={() => void resolveConflictOverwrite()}
+            >
+              用我的版本覆盖
+            </Button>,
+          ]}
+        >
+          <p style={{ marginBottom: 8 }}>
+            <code>{saveConflict?.path}</code>
+          </p>
+          <p style={{ marginBottom: 8 }}>
+            这篇笔记在你编辑期间被其他程序修改过（例如 Syncthing 同步过来的新版本）。
+            为避免覆盖别人的改动，自动保存已暂停。
+          </p>
+          <p style={{ marginBottom: 0 }}>
+            「另存为冲突副本」会把你的内容存成一个新文件，并把当前标签切换到磁盘上的新版本。
+          </p>
+        </Modal>
+
+        <GlobalSearchModal
+          open={globalSearchOpen}
+          items={items}
+          getBody={(path) => notesRef.current[path] ?? ''}
+          getSearchText={getSearchText}
+          onOpenNote={openSearchResult}
+          onClose={() => setGlobalSearchOpen(false)}
+        />
+
+        <SettingsModal
+          open={settingsOpen}
+          settings={settings}
+          onChange={changeSettings}
+          onClose={() => setSettingsOpen(false)}
+          initialTab={
+            settingsParam === 'colors' ||
+            settingsParam === 'ui' ||
+            settingsParam === 'shortcuts' ||
+            settingsParam === 'layout'
+              ? settingsParam
+              : 'ui'
+          }
+        />
+
+        {imageMenu && (
+          <>
+            <div
+              className="context-menu-backdrop"
+              onClick={() => setImageMenu(null)}
+              onContextMenu={(event) => {
+                event.preventDefault()
+                setImageMenu(null)
+              }}
+            />
+            <div
+              className="context-menu"
+              style={{
+                left: Math.min(imageMenu.x, window.innerWidth - 180),
+                top: Math.min(imageMenu.y, window.innerHeight - 96),
+              }}
+            >
+              <Menu
+                items={[
+                  { key: 'copy', label: '复制' },
+                  { key: 'rename', label: '重命名' },
+                ]}
+                onClick={({ key }) => {
+                  const menu = imageMenu
+                  setImageMenu(null)
+                  if (key === 'copy') void copyImageFromMenu(menu.src)
+                  if (key === 'rename') openImageRename(menu.src)
+                }}
+              />
+            </div>
+          </>
+        )}
+
+        {imagePreview && (
+          <AntImage
+            src={resolveImageSrcRef.current(imagePreview)}
+            preview={{
+              visible: true,
+              src: resolveImageSrcRef.current(imagePreview),
+              onVisibleChange: (visible) => {
+                if (!visible) setImagePreview(null)
+              },
+            }}
+            style={{ display: 'none' }}
+          />
+        )}
+
+      </div>
+
+      {booting && <BootSplash />}
+    </ConfigProvider>
+  )
+}

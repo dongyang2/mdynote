@@ -1,0 +1,2488 @@
+:root {
+  --bg: #f3f1ec;
+  --panel: #fbfaf8;
+  --border: #e4e0d8;
+  --text: #1f2329;
+  --muted: #8a857c;
+  --accent: #2f6fed;
+  /* 标签页尺寸：改这里即可，Vite dev 下保存 CSS 会立即热更新。
+     --tab-height 是单个标签高度，--tabbar-height 是标签栏/文件目录/大纲头部高度。
+     建议 --tab-height ≤ --tabbar-height - 10px（上下各留 5px 内边距）。 */
+  --tab-height: 28px;
+  --tabbar-height: 35px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  /* 窗口是 transparent 的：根节点保持透明，底色交给 .app，透明度才能透到桌面。 */
+  background: transparent;
+}
+
+body {
+  color: var(--text);
+  font-family: 'Noto Sans SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.app {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 900px;
+  background: var(--panel);
+}
+
+/* 启动恢复笔记区时的过渡页：盖住界面，避免欢迎页先闪一下。 */
+.boot-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: var(--bg);
+  color: var(--muted);
+  user-select: none;
+}
+
+.boot-splash-spinner {
+  width: 18px;
+  height: 18px;
+  border: 2px solid #d8d0c1;
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: boot-splash-spin 0.8s linear infinite;
+}
+
+.boot-splash-brand {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  color: var(--text);
+}
+
+.boot-splash-hint {
+  font-size: 12px;
+}
+
+@keyframes boot-splash-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- header / tabs ---------- */
+
+.app-header {
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 0 0 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  flex: none;
+  user-select: none;
+}
+
+.app-header-minimal {
+  height: 30px;
+}
+
+.app-header-minimal .window-control {
+  height: 30px;
+}
+
+.brand {
+  font-weight: 700;
+  font-size: 14px;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+}
+
+.brand span {
+  font-weight: 400;
+  font-size: 10.5px;
+  color: var(--muted);
+  background: #eee9df;
+  padding: 2px 6px;
+  border-radius: 4px;
+  margin-left: 5px;
+  vertical-align: 1px;
+}
+
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  height: auto;
+  padding: 0;
+}
+
+.tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: var(--tab-height);
+  box-sizing: border-box;
+  padding: 4px 9px;
+  font-size: 12.5px;
+  line-height: 1.2;
+  border-radius: 4px;
+  color: #5b564d;
+  cursor: pointer;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.tab.active {
+  background: #fff;
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.tab-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* 宽度随标题文字自适应；上限来自 设置 → 界面 → 标签栏 的「最大宽度（字）」 */
+  max-width: calc(var(--tab-max-chars, 9) * 1em);
+}
+
+.tab > .anticon {
+  flex: none;
+  font-size: 11px;
+}
+
+.tab-close {
+  border: none;
+  background: none;
+  padding: 0;
+  display: flex;
+  color: #a09a90;
+  cursor: pointer;
+  font-size: 10px;
+}
+
+.tab-close:hover {
+  color: #c0392b;
+}
+
+.header-note {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* 所有标签都关闭时的编辑区：只有工作区底色，没有纸张。 */
+.editor-empty {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--bg);
+  color: var(--muted);
+  user-select: none;
+}
+
+.editor-empty-title {
+  font-size: 13px;
+  color: #6d675d;
+}
+
+.editor-empty-hint {
+  font-size: 11.5px;
+}
+
+/* ---------- body ---------- */
+
+.app-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.sidebar {
+  width: 250px;
+  flex: none;
+  border-right: 1px solid var(--border);
+  background: var(--panel);
+  display: flex;
+}
+
+.sidebar-inner {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.sidebar-header {
+  padding: 12px 14px 6px;
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #5b564d;
+  letter-spacing: 0.3px;
+}
+
+.sidebar-sort {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sidebar-hint {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.sidebar .ant-tree {
+  flex: 1;
+  overflow: auto;
+  padding: 0 8px;
+  font-size: 12.5px;
+  background: transparent;
+}
+
+.sidebar .ant-tree .ant-tree-node-content-wrapper {
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.sidebar .ant-tree .ant-tree-treenode {
+  width: 100%;
+}
+
+.tree-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.tree-icon.folder {
+  color: #b0873c;
+}
+
+.tree-icon.note {
+  color: #7c8a9a;
+}
+
+.tree-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- tree drag & drop ---------- */
+
+/* 指针拖拽期间禁止选中文字，并在侧栏显示抓取光标。 */
+body.tree-dragging,
+body.tree-dragging * {
+  user-select: none;
+}
+
+.sidebar-inner.tree-drag-active,
+.sidebar-inner.tree-drag-active * {
+  cursor: grabbing;
+}
+
+/* class 挂在 tree-title / sidebar-inner 上：这两个元素的 className 稳定，
+   rc-tree 自动展开重渲染时不会把拖拽高亮 class 覆盖掉。 */
+.sidebar .tree-title.tree-drag-source {
+  opacity: 0.45;
+}
+
+.sidebar .tree-title.tree-drop-hover {
+  background: #e9f0fd;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px #9dbcf5;
+}
+
+.sidebar-inner.tree-drop-root .ant-tree {
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px #9dbcf5;
+}
+
+.sidebar-footer {
+  padding: 8px 14px;
+  font-size: 10.5px;
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+}
+
+/* ---------- workspace ---------- */
+
+.workspace {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg);
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.toolbar-spacer {
+  flex: 1;
+}
+
+.color-picker-wrap {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 2px;
+}
+
+.editor-scroll {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  padding: 26px 24px 40px;
+}
+
+.paper {
+  flex: 1 0 auto;
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
+  background: #fff;
+  border: 1px solid #e7e2d9;
+  border-radius: 6px;
+  box-shadow:
+    0 1px 2px rgba(31, 35, 41, 0.04),
+    0 10px 30px rgba(31, 35, 41, 0.05);
+  min-height: 420px;
+}
+
+.mdynote-prosemirror {
+  padding: 54px 62px 80px;
+  outline: none;
+  font-size: 16px;
+  line-height: 1.85;
+  color: #1f2329;
+  word-break: break-word;
+}
+
+.mdynote-prosemirror > *:first-child {
+  margin-top: 0;
+}
+
+.mdynote-prosemirror h1 {
+  font-size: 35px;
+  line-height: 1.3;
+  margin: 1.3em 0 0.55em;
+  font-weight: 900;
+  letter-spacing: -0.2px;
+  color: var(--h1-color, #14963c);
+}
+
+.mdynote-prosemirror h2 {
+  font-size: 32px;
+  line-height: 1.35;
+  margin: 1.3em 0 0.5em;
+  font-weight: 800;
+  color: var(--h2-color, #d7c842);
+}
+
+.mdynote-prosemirror h3 {
+  font-size: 29px;
+  line-height: 1.4;
+  margin: 1.2em 0 0.4em;
+  font-weight: 700;
+  color: var(--h3-color, #a034d0);
+}
+
+.mdynote-prosemirror h4 {
+  font-size: 26px;
+  line-height: 1.4;
+  margin: 1.1em 0 0.4em;
+  font-weight: 600;
+  color: var(--h4-color, #1478bc);
+}
+
+.mdynote-prosemirror h5 {
+  font-size: 22px;
+  line-height: 1.45;
+  margin: 1em 0 0.35em;
+  font-weight: 550;
+  color: var(--h5-color, #424850);
+}
+
+.mdynote-prosemirror h6 {
+  font-size: 18px;
+  line-height: 1.45;
+  margin: 1em 0 0.3em;
+  font-weight: 550;
+  color: var(--h6-color, #000000);
+}
+
+.mdynote-prosemirror p {
+  margin: 0.65em 0;
+}
+
+.mdynote-prosemirror img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0.8em 0;
+  border-radius: 4px;
+}
+
+.mdynote-prosemirror .image-node {
+  position: relative;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0.8em 0;
+}
+
+.mdynote-prosemirror .image-node img {
+  margin: 0;
+}
+
+.mdynote-prosemirror .image-node-filename {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  max-width: calc(100% - 16px);
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: rgba(25, 28, 33, 0.8);
+  color: #fff;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  pointer-events: none;
+}
+
+.mdynote-prosemirror .image-node:hover .image-node-filename {
+  opacity: 1;
+}
+
+.mdynote-prosemirror .image-node.ProseMirror-selectednode img {
+  outline: 2px solid #2f6fed;
+  outline-offset: 2px;
+}
+
+.mdynote-prosemirror img.ProseMirror-selectednode {
+  outline: 2px solid #2f6fed;
+  outline-offset: 2px;
+}
+
+.mdynote-prosemirror strong {
+  font-weight: 700;
+}
+
+.mdynote-prosemirror em {
+  font-style: italic;
+}
+
+.mdynote-prosemirror s {
+  color: #857f75;
+}
+
+.mdynote-prosemirror code {
+  background: #f3f0e9;
+  border: 1px solid #e8e3d8;
+  border-radius: 4px;
+  padding: 0.1em 0.35em;
+  font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  font-size: 0.88em;
+}
+
+/* 新建但还没输入内容的行内代码：显示一个待填写提示 */
+.mdynote-prosemirror .inline-code-node {
+  display: inline;
+}
+
+.mdynote-prosemirror .inline-code {
+  cursor: text;
+}
+
+.mdynote-prosemirror .inline-code-selected .inline-code {
+  outline: 2px solid rgba(47, 111, 237, 0.35);
+  outline-offset: 1px;
+}
+
+/* 就地编辑时的输入框：外观跟行内代码一致 */
+.mdynote-prosemirror .inline-code-input {
+  font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  font-size: 0.88em;
+  line-height: inherit;
+  padding: 0.1em 0.35em;
+  border: 1px solid #c9c2b4;
+  border-radius: 4px;
+  background: #f3f0e9;
+  color: inherit;
+  outline: 2px solid rgba(47, 111, 237, 0.35);
+  outline-offset: 1px;
+  min-width: 3em;
+}
+
+.mdynote-prosemirror pre {
+  background: #f7f5f0;
+  border: 1px solid #e8e3d9;
+  border-radius: 6px;
+  padding: 14px 16px;
+  overflow: auto;
+  font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.mdynote-prosemirror pre code {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: inherit;
+}
+
+.mdynote-prosemirror blockquote {
+  border-left: 3px solid #d8d2c6;
+  margin: 1em 0;
+  padding: 0.2em 0 0.2em 1em;
+  color: #6c675e;
+}
+
+.mdynote-prosemirror ul,
+.mdynote-prosemirror ol {
+  padding-left: 1.5em;
+  margin: 0.6em 0;
+}
+
+.mdynote-prosemirror li {
+  margin: 0.2em 0;
+}
+
+.mdynote-prosemirror table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1em 0;
+  font-size: 0.94em;
+}
+
+.mdynote-prosemirror th,
+.mdynote-prosemirror td {
+  border: 1px solid #e2ddd3;
+  padding: 6px 10px;
+  text-align: left;
+  /* 单元格内容靠上对齐，不再垂直居中 */
+  vertical-align: top;
+}
+
+.mdynote-prosemirror th {
+  background: #f7f5f0;
+  font-weight: 600;
+}
+
+.mdynote-prosemirror hr {
+  border: none;
+  border-top: 1px solid #e2ddd3;
+  margin: 2em 0;
+}
+
+.mdynote-prosemirror a {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+/* 裸链接的纯装饰（Decoration，不改正文）：跟 Markdown 链接同样的蓝色下划线 */
+.mdynote-prosemirror .url-link-text {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  text-underline-offset: 2px;
+}
+
+.mdynote-prosemirror ::selection {
+  background: rgba(47, 111, 237, 0.18);
+}
+
+/* ---------- markdown inspector ---------- */
+
+.md-preview-wrap {
+  border-top: 1px solid var(--border);
+  background: #1f2329;
+  color: #d7dce2;
+  max-height: 34%;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+}
+
+.md-preview-title {
+  padding: 6px 12px;
+  font-size: 10.5px;
+  color: #8f9aa8;
+  border-bottom: 1px solid #2c333c;
+  flex: none;
+}
+
+.md-preview {
+  margin: 0;
+  padding: 10px 16px 16px;
+  overflow: auto;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+/* ---------- outline ---------- */
+
+.outline {
+  width: 230px;
+  flex: none;
+  border-left: 1px solid var(--border);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+}
+
+.outline-header {
+  height: var(--tabbar-height);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px 0 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #5b564d;
+}
+
+.outline-body {
+  flex: 1;
+  overflow: auto;
+  padding: 6px 6px 20px 1px;
+}
+
+.outline-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: none;
+  font-size: 12.5px;
+  color: #4d4840;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: inherit;
+}
+
+.outline-item:hover {
+  background: #efeae0;
+}
+
+.outline-item.level-1 {
+  font-weight: 600;
+  color: #2c2925;
+}
+
+.outline-item.level-3,
+.outline-item.level-4,
+.outline-item.level-5,
+.outline-item.level-6 {
+  color: #7a756c;
+  font-size: 12px;
+}
+
+.outline-empty {
+  padding: 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.outline-collapsed {
+  width: 30px;
+  flex: none;
+  border-left: 1px solid var(--border);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding-top: 12px;
+  font-size: 10.5px;
+  color: var(--muted);
+  cursor: pointer;
+  border-top: none;
+  border-right: none;
+  border-bottom: none;
+}
+
+.outline-collapsed:hover {
+  color: var(--text);
+  background: #f4f0e8;
+}
+
+/* ---------- status ---------- */
+
+.statusbar {
+  height: 27px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  font-size: 11px;
+  color: #7a756c;
+  flex: none;
+}
+
+.status-sep {
+  color: #c9c3b8;
+}
+
+.status-spacer {
+  flex: 1;
+}
+
+.status-filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 46%;
+}
+
+.status-saved {
+  color: #2e8b57;
+}
+
+.loading {
+  margin: 40px;
+  color: var(--muted);
+}
+
+/* ---------- lowlight / highlight.js tokens (One Light) ---------- */
+
+.mdynote-prosemirror pre .hljs-comment,
+.mdynote-prosemirror pre .hljs-quote {
+  color: #a0a1a7;
+  font-style: italic;
+}
+
+.mdynote-prosemirror pre .hljs-keyword,
+.mdynote-prosemirror pre .hljs-selector-tag,
+.mdynote-prosemirror pre .hljs-doctag,
+.mdynote-prosemirror pre .hljs-formula {
+  color: #a626a4;
+}
+
+.mdynote-prosemirror pre .hljs-string,
+.mdynote-prosemirror pre .hljs-regexp,
+.mdynote-prosemirror pre .hljs-addition,
+.mdynote-prosemirror pre .hljs-attribute,
+.mdynote-prosemirror pre .hljs-meta .hljs-string {
+  color: #50a14f;
+}
+
+.mdynote-prosemirror pre .hljs-number,
+.mdynote-prosemirror pre .hljs-literal,
+.mdynote-prosemirror pre .hljs-variable,
+.mdynote-prosemirror pre .hljs-template-variable,
+.mdynote-prosemirror pre .hljs-type,
+.mdynote-prosemirror pre .hljs-params {
+  color: #986801;
+}
+
+.mdynote-prosemirror pre .hljs-title,
+.mdynote-prosemirror pre .hljs-title.class_,
+.mdynote-prosemirror pre .hljs-title.function_,
+.mdynote-prosemirror pre .hljs-section,
+.mdynote-prosemirror pre .hljs-selector-id {
+  color: #4078f2;
+}
+
+.mdynote-prosemirror pre .hljs-built_in,
+.mdynote-prosemirror pre .hljs-symbol,
+.mdynote-prosemirror pre .hljs-bullet,
+.mdynote-prosemirror pre .hljs-link {
+  color: #0184bc;
+}
+
+.mdynote-prosemirror pre .hljs-meta,
+.mdynote-prosemirror pre .hljs-selector-class,
+.mdynote-prosemirror pre .hljs-name,
+.mdynote-prosemirror pre .hljs-tag {
+  color: #e45649;
+}
+
+.mdynote-prosemirror pre .hljs-emphasis {
+  font-style: italic;
+}
+
+.mdynote-prosemirror pre .hljs-strong {
+  font-weight: 700;
+}
+
+/* ---------- inline highlight ---------- */
+
+.picker-label {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin: 0 1px 0 6px;
+}
+
+.mdynote-prosemirror mark {
+  background-color: #fff3a3;
+  color: inherit;
+  padding: 0 0.08em;
+  border-radius: 2px;
+}
+
+.mdynote-prosemirror mark.hltr-yellow { background-color: #fff3a3; }
+.mdynote-prosemirror mark.hltr-green { background-color: #c8f7c5; }
+.mdynote-prosemirror mark.hltr-blue { background-color: #bde0fe; }
+.mdynote-prosemirror mark.hltr-pink { background-color: #ffc8dd; }
+.mdynote-prosemirror mark.hltr-purple { background-color: #e0c3fc; }
+.mdynote-prosemirror mark.hltr-orange { background-color: #ffd6a5; }
+.mdynote-prosemirror mark.hltr-red { background-color: #ffb3b3; }
+
+/* ---------- heading spacing (settings) ---------- */
+
+.mdynote-prosemirror h1,
+.mdynote-prosemirror h2,
+.mdynote-prosemirror h3,
+.mdynote-prosemirror h4,
+.mdynote-prosemirror h5,
+.mdynote-prosemirror h6 {
+  margin-top: var(--heading-gap-top, 26px);
+  margin-bottom: var(--heading-gap-bottom, 10px);
+}
+
+/* ---------- table overlay ---------- */
+
+.mdynote-prosemirror .tableWrapper {
+  overflow-x: auto;
+  margin: 1em 0;
+}
+
+.mdynote-prosemirror .tableWrapper table {
+  margin: 0;
+}
+
+.table-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 12;
+}
+
+.table-plus {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid #d9d2c6;
+  background: #fff;
+  color: #7a756c;
+  box-shadow: 0 2px 6px rgba(31, 35, 41, 0.08);
+  cursor: pointer;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  padding: 0;
+  transition: all 0.12s ease;
+}
+
+.table-plus:hover {
+  color: #2f6fed;
+  border-color: #2f6fed;
+  background: #f4f7ff;
+}
+
+.table-menu {
+  position: absolute;
+  pointer-events: auto;
+}
+
+/* ---------- settings modal ---------- */
+
+.setting-block {
+  padding-top: 4px;
+}
+
+.setting-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.setting-desc {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 4px 0 16px;
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.setting-label {
+  width: auto;
+  min-width: 64px;
+  flex: none;
+  font-size: 12.5px;
+  color: #4d4840;
+  white-space: nowrap;
+}
+
+.setting-slider {
+  flex: 1;
+}
+
+/* ---------- split color control ---------- */
+
+.color-split {
+  display: flex;
+  align-items: stretch;
+  height: 24px;
+  border: 1px solid #ddd8ce;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #fff;
+}
+
+.color-split-swatch {
+  width: 28px;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+.color-split-arrow {
+  width: 18px;
+  border: none;
+  border-left: 1px solid #ddd8ce;
+  background: #fff;
+  color: #7a756c;
+  font-size: 9px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.color-split-arrow:hover {
+  background: #f4f0e8;
+}
+
+.color-panel {
+  width: 238px;
+}
+
+.color-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+
+.color-chip {
+  height: 24px;
+  border-radius: 4px;
+  border: 1px solid rgba(31, 35, 41, 0.12);
+  cursor: pointer;
+  padding: 0;
+}
+
+.color-chip.selected {
+  box-shadow:
+    inset 0 0 0 2px #fff,
+    0 0 0 2px #2f6fed;
+}
+
+.color-custom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: #5b564d;
+}
+
+.color-custom-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid #ddd8ce;
+  border-radius: 4px;
+  background: #fff;
+  color: #5b564d;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.color-custom-trigger:hover {
+  border-color: #b9ad98;
+}
+
+.color-custom-trigger-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  border: 1px solid rgba(31, 35, 41, 0.12);
+}
+
+.color-custom code {
+  font-size: 11px;
+  color: #8a857c;
+}
+
+.color-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+/* 确定按钮：暖米色，比面板底色稍微深一点，不用主题蓝 */
+.color-actions .color-confirm-button {
+  background: #ded3c0;
+  border-color: #c9bda6;
+  color: #3f3a33;
+  box-shadow: none;
+}
+
+.color-actions .color-confirm-button:not(:disabled):not(.ant-btn-disabled):hover {
+  background: #d3c6b0 !important;
+  border-color: #bcae95 !important;
+  color: #2c2925 !important;
+}
+
+/* ---------- table size picker ---------- */
+
+.table-picker {
+  user-select: none;
+}
+
+.table-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 18px);
+  gap: 3px;
+}
+
+.table-picker-cell {
+  width: 18px;
+  height: 18px;
+  border: 1px solid #e2ddd3;
+  background: #fff;
+  border-radius: 2px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.table-picker-cell.active {
+  background: #dbe7ff;
+  border-color: #2f6fed;
+}
+
+.table-picker-label {
+  margin-top: 6px;
+  text-align: center;
+  font-size: 11px;
+  color: #7a756c;
+}
+
+/* ---------- sort direction icon ---------- */
+
+.sort-direction {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11px;
+}
+
+.sort-bar {
+  display: inline-block;
+  width: 1.5px;
+  height: 11px;
+  background: currentColor;
+  border-radius: 1px;
+}
+
+/* ---------- settings modal drag ---------- */
+
+.settings-modal-root .ant-modal-header {
+  cursor: move;
+  user-select: none;
+}
+
+.settings-modal-root .ant-modal-header .ant-modal-close {
+  cursor: pointer;
+}
+
+body.settings-modal-dragging,
+body.settings-modal-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+/* ---------- settings palette ---------- */
+
+.settings-tabs .ant-tabs-nav {
+  min-width: 88px;
+}
+
+.settings-tabs .ant-tabs-content-holder {
+  padding-left: 10px;
+}
+
+.palette-editor {
+  padding: 2px 0 6px;
+}
+
+.palette-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 10px 0 8px;
+}
+
+.palette-item {
+  position: relative;
+  width: 34px;
+  height: 28px;
+}
+
+.palette-chip {
+  width: 34px;
+  height: 28px;
+  border-radius: 4px;
+  border: 1px solid rgba(31, 35, 41, 0.14);
+  cursor: pointer;
+  padding: 0;
+}
+
+.palette-item.is-default .palette-chip {
+  box-shadow: 0 0 0 2px #2f6fed;
+}
+
+.palette-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1px solid #d8d2c6;
+  background: #fff;
+  color: #8a857c;
+  font-size: 10px;
+  line-height: 1;
+  padding: 0;
+  cursor: pointer;
+  display: none;
+}
+
+.palette-item:hover .palette-remove {
+  display: block;
+}
+
+.palette-remove:disabled {
+  display: none;
+}
+
+.palette-add {
+  position: relative;
+  width: 34px;
+  height: 28px;
+  border: 1px dashed #cfc8bb;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: #8a857c;
+}
+
+.palette-add input[type='color'] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.palette-add span {
+  font-size: 15px;
+}
+
+.palette-current {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #7a756c;
+}
+
+.palette-current-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid rgba(31, 35, 41, 0.14);
+}
+
+.palette-current code {
+  font-size: 11px;
+  color: #5b564d;
+}
+
+/* ---------- resizable panels ---------- */
+
+.resize-handle {
+  width: 6px;
+  flex: none;
+  cursor: col-resize;
+  background: transparent;
+  transition: background 0.12s ease;
+  z-index: 5;
+}
+
+.resize-handle:hover {
+  background: #e2dccd;
+}
+
+body.resizing,
+body.resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+/* ---------- outline active heading ---------- */
+
+.outline-item.active {
+  color: var(--outline-active-color, #2f6fed);
+  background: #f1f4fb;
+  font-weight: 600;
+}
+
+.outline-item.active:hover {
+  background: #e9eef9;
+}
+
+/* ---------- settings single color ---------- */
+
+.palette-chip.selected {
+  box-shadow: 0 0 0 2px #2f6fed;
+}
+
+/* ---------- resize handle: larger hit area, no content overlap ---------- */
+
+.resize-handle {
+  width: 8px;
+  margin: 0;
+  position: relative;
+  touch-action: none;
+  z-index: 8;
+}
+
+.resize-handle::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  background: transparent;
+  transition: background 0.12s ease;
+}
+
+.resize-handle:hover::after {
+  background: #c9bfae;
+}
+
+.resize-handle:hover {
+  background: transparent;
+}
+
+/* ---------- compact sidebar / outline ---------- */
+
+.sidebar.compact .sidebar-header {
+  padding: 8px 6px 4px;
+  justify-content: flex-end;
+}
+
+.sidebar.compact .sidebar-header > span {
+  display: none;
+}
+
+.sidebar.compact .sidebar-sort {
+  margin-left: auto;
+}
+
+.sidebar.compact .sidebar-sort .ant-select {
+  display: none;
+}
+
+.sidebar.compact .sidebar-footer {
+  display: none;
+}
+
+.sidebar.compact .ant-tree {
+  padding: 0 2px;
+}
+
+
+/* ---------- status bar right aligned ---------- */
+
+.statusbar {
+  justify-content: flex-end;
+}
+
+/* ---------- sidebar: hard-clip tree content at panel width ---------- */
+
+.sidebar,
+.sidebar-inner {
+  overflow: hidden;
+}
+
+.sidebar-inner {
+  min-width: 0;
+}
+
+.sidebar .ant-tree {
+  min-width: 0;
+  overflow-x: hidden;
+}
+
+.sidebar .ant-tree .ant-tree-treenode {
+  width: 100%;
+  min-width: 0;
+}
+
+.sidebar .ant-tree .ant-tree-node-content-wrapper {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.sidebar .tree-title,
+.sidebar .tree-label {
+  min-width: 0;
+}
+
+.sidebar-header {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.outline {
+  overflow: hidden;
+}
+
+.outline-body {
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.outline-body::-webkit-scrollbar {
+  width: 8px;
+}
+
+.outline-body::-webkit-scrollbar-thumb {
+  background: #d8d0c1;
+  border-radius: 4px;
+}
+
+.outline .outline-item {
+  min-width: 0;
+}
+
+/* ---------- top row alignment: app header / sidebar / tabs / outline ---------- */
+
+
+.header-spacer {
+  flex: 1;
+  align-self: stretch;
+}
+
+.header-note {
+  margin-right: 10px;
+}
+
+/* 应用内标题栏的窗口按钮（原生标题栏已关闭） */
+.window-controls {
+  display: flex;
+  align-items: stretch;
+  align-self: stretch;
+  margin-left: 4px;
+  flex: none;
+}
+
+.window-control {
+  width: 46px;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: #5b564d;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: default;
+  padding: 0;
+}
+
+.window-control:hover {
+  background: rgba(31, 35, 41, 0.08);
+}
+
+.window-control.close:hover {
+  background: #e81123;
+  color: #fff;
+}
+
+.workspace-topbar {
+  min-height: var(--tabbar-height);
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 0 6px 0 8px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.workspace-topbar .tabs {
+  height: auto;
+  min-height: var(--tabbar-height);
+  padding: 5px 0;
+  align-items: flex-start;
+  gap: 4px;
+  flex: 1;
+  overflow: hidden;
+}
+
+.workspace-topbar .tabs-single {
+  height: var(--tabbar-height);
+  min-height: var(--tabbar-height);
+  flex-wrap: nowrap;
+  align-items: center;
+  padding: 0;
+}
+
+.workspace-topbar .tabs-stacked {
+  flex-wrap: wrap;
+  align-content: flex-start;
+}
+
+.workspace-topbar > .ant-btn {
+  align-self: flex-start;
+  margin-top: 8px;
+  flex: none;
+}
+
+.workspace-topbar .tab {
+  border-radius: 4px;
+  border: 1px solid transparent;
+  padding: 4px 9px;
+}
+
+.workspace-topbar .tab.active {
+  background: #fff;
+  border-color: var(--border);
+}
+
+.sidebar-header {
+  height: var(--tabbar-height);
+  box-sizing: border-box;
+  padding: 0 14px;
+  align-items: center;
+}
+
+.sidebar.compact .sidebar-header {
+  height: var(--tabbar-height);
+  padding: 0 4px;
+  justify-content: flex-end;
+}
+
+.outline-header {
+  height: var(--tabbar-height);
+  box-sizing: border-box;
+}
+
+/* tabs were previously in app-header; remove the old top padding */
+.app-header .tabs {
+  padding-top: 0;
+  height: 100%;
+}
+
+/* ---------- shortcut settings ---------- */
+
+.settings-tabs .ant-tabs-content-holder {
+  max-height: 70vh;
+  overflow: auto;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid #f0ece3;
+}
+
+.shortcut-row:last-child {
+  border-bottom: none;
+}
+
+.shortcut-info {
+  min-width: 0;
+}
+
+.shortcut-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #3f3a33;
+}
+
+.shortcut-desc {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.shortcut-recorder {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.shortcut-key {
+  min-width: 118px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid #d8d0c1;
+  border-radius: 4px;
+  background: #fbfaf8;
+  color: #3f3a33;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.shortcut-key:hover {
+  border-color: #b9ad98;
+}
+
+.shortcut-key.recording {
+  border-color: #2f6fed;
+  color: #2f6fed;
+  background: #f1f5ff;
+}
+
+
+/* ---------- KaTeX math nodes ---------- */
+
+.mdynote-prosemirror .tiptap-mathematics-render {
+  padding: 0 0.1em;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.mdynote-prosemirror .tiptap-mathematics-render:hover {
+  background: #f4f1e9;
+}
+
+.mdynote-prosemirror .tiptap-mathematics-render[data-type='block-math'] {
+  display: block;
+  text-align: center;
+  margin: 0.8em 0;
+  padding: 0.6em 0.8em;
+  background: #faf8f3;
+  border: 1px solid #ece7dc;
+}
+
+.mdynote-prosemirror .katex {
+  font-size: 1.05em;
+}
+
+/* ---------- sidebar actions / global search ---------- */
+
+.sidebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sidebar.compact .sidebar-sort .sort-menu-button {
+  display: none;
+}
+
+.global-search-hint {
+  margin: 10px 0 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.global-search-results {
+  max-height: 52vh;
+  overflow: auto;
+  margin: 0 -6px;
+}
+
+.global-search-empty {
+  padding: 24px 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.global-search-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.global-search-item:hover {
+  background: #f4f0e8;
+}
+
+.global-search-icon {
+  color: #7c8a9a;
+  margin-top: 2px;
+}
+
+.global-search-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.global-search-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #2c2925;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.global-search-badge {
+  font-size: 10px;
+  font-weight: 400;
+  color: #8a857c;
+  background: #eee9df;
+  border-radius: 3px;
+  padding: 1px 4px;
+}
+
+.global-search-path {
+  font-size: 10.5px;
+  color: #a09a90;
+}
+
+.global-search-snippet {
+  font-size: 11.5px;
+  color: #5b564d;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 未打开笔记区时的引导条 ---------- */
+.notebook-guide {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: #fdf4dc;
+  border-bottom: 1px solid #eddfb5;
+  color: #7a5c10;
+  font-size: 12px;
+}
+
+.notebook-guide-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notebook-guide-btn {
+  flex: none;
+  padding: 3px 10px;
+  border: 1px solid #dfc98d;
+  border-radius: 4px;
+  background: #fffdf6;
+  color: #6b5313;
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.notebook-guide-btn:hover {
+  background: #fff8e2;
+}
+
+.notebook-guide-btn.primary {
+  border-color: #c9a94e;
+  background: #f2dfa2;
+  font-weight: 600;
+}
+
+.notebook-guide-btn.primary:hover {
+  background: #ead48c;
+}
+
+/* ---------- in-file find bar ---------- */
+
+.find-bar {
+  min-height: 34px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 8px;
+  background: #fbfaf8;
+  border-bottom: 1px solid var(--border);
+}
+
+.find-input {
+  width: 280px;
+}
+
+.find-replace-input {
+  width: 170px;
+}
+
+.find-count {
+  min-width: 46px;
+  text-align: center;
+  font-size: 11px;
+  color: #7a756c;
+  font-variant-numeric: tabular-nums;
+}
+
+.shortcut-defaults-note {
+  font-size: 11px;
+  color: var(--muted);
+  margin: 4px 0 8px;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+}
+
+.formula-symbol {
+  font-weight: 700;
+  margin-right: 3px;
+  font-family: 'Times New Roman', serif;
+}
+
+/* 行内代码按钮：用反引号本身当图标，跟 Markdown 语法一致 */
+.inline-code-symbol {
+  font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: -0.5px;
+  line-height: 1;
+}
+
+.context-menu-anchor {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+/* ---------- blank-area context menu ---------- */
+
+.context-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+}
+
+.context-menu {
+  position: fixed;
+  z-index: 1001;
+  min-width: 160px;
+  padding: 4px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(31, 35, 41, 0.12);
+}
+
+.context-menu .ant-menu {
+  border: none;
+  box-shadow: none;
+  background: transparent;
+}
+
+/* ---------- in-body math editing ---------- */
+
+.math-node {
+  position: relative;
+}
+
+.math-inline {
+  display: inline-block;
+  vertical-align: baseline;
+}
+
+.math-render {
+  cursor: text;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.math-render:hover {
+  background: #f4f1e9;
+}
+
+.math-inline-editor {
+  min-width: 180px;
+  max-width: 100%;
+  padding: 2px 6px;
+  border: 1px solid #2f6fed;
+  border-radius: 3px;
+  background: #f8faff;
+  color: #1f2329;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 0.9em;
+  outline: none;
+}
+
+.math-block {
+  display: block;
+  margin: 0.8em 0;
+  padding: 0.5em 0.7em;
+  background: #faf8f3;
+  border: 1px solid #ece7dc;
+  border-radius: 4px;
+}
+
+.math-block .math-render {
+  display: block;
+  text-align: center;
+}
+
+.math-block-editor {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  padding: 6px 8px;
+  border: 1px solid #2f6fed;
+  border-radius: 3px;
+  background: #f8faff;
+  color: #1f2329;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  outline: none;
+}
+
+/* ---------- find highlights ---------- */
+
+.search-hit {
+  background: #ffe58f;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(255, 197, 61, 0.55);
+}
+
+.search-hit-current {
+  background: #ffc53d;
+  box-shadow: 0 0 0 2px rgba(255, 145, 0, 0.55);
+}
+
+.math-node.search-hit {
+  outline: 1px solid #ffb020;
+  outline-offset: 1px;
+  border-radius: 3px;
+}
+
+.brand {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.brand-icon {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  border-radius: 4px;
+  flex: none;
+}
+
+.brand:hover {
+  opacity: 0.72;
+}
+
+/* live KaTeX preview while editing a formula */
+.math-live-preview {
+  display: block;
+  min-height: 30px;
+  margin-bottom: 5px;
+  padding: 4px 6px;
+  background: #fff;
+  border: 1px dashed #d8d0c1;
+  border-radius: 3px;
+  color: #1f2329;
+  font-size: 0.95em;
+}
+
+.math-live-preview-inline {
+  display: inline-block;
+  min-height: 0;
+  vertical-align: middle;
+  margin: 0 4px 0 0;
+  padding: 1px 4px;
+  background: transparent;
+  border: none;
+}
+
+.math-inline.math-editing {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.math-inline.math-editing .math-live-preview-inline {
+  flex: none;
+  background: #faf8f3;
+  border: 1px solid #ece7dc;
+  border-radius: 3px;
+  padding: 3px 6px;
+}
+
+.math-inline.math-editing .math-inline-editor {
+  flex: 1;
+  min-width: 140px;
+}
+
+/* Large outlines: skip layout/paint for rows outside the viewport. */
+.outline-item {
+  content-visibility: auto;
+  contain-intrinsic-size: 26px;
+}
+
+.outline-body {
+  overscroll-behavior: contain;
+}
+
+/* Large file trees: avoid painting offscreen rows. */
+.sidebar .ant-tree-treenode {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 28px;
+}
+
+/* Collapsible outline rows */
+.outline-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.outline-toggle {
+  flex: none;
+  width: 16px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #8a857c;
+  font-size: 9px;
+  cursor: pointer;
+}
+
+.outline-toggle:hover {
+  color: #4d4840;
+  background: #efeae0;
+  border-radius: 3px;
+}
+
+.outline-toggle-spacer {
+  flex: none;
+  width: 16px;
+}
+
+.outline-row .outline-item {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  padding-left: 4px;
+  padding-right: 4px;
+}
+
+.outline-row .outline-item.active {
+  padding-left: 4px;
+}
+
+/* draggable tabs */
+.tab {
+  cursor: grab;
+}
+
+.tab:active {
+  cursor: grabbing;
+}
+
+.tab.dragging {
+  opacity: 0.45;
+}
+
+.tab-close {
+  cursor: pointer;
+}
+
+.tab {
+  user-select: none;
+}
+
+/* drop indicator while reordering tabs */
+.tab {
+  position: relative;
+}
+
+.tab.drop-before::before,
+.tab.drop-after::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  width: 2px;
+  border-radius: 1px;
+  background: #2f6fed;
+  box-shadow: 0 0 0 1px rgba(47, 111, 237, 0.18);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.tab.drop-before::before {
+  left: -3px;
+}
+
+.tab.drop-after::after {
+  right: -3px;
+}
+
+/* inline tree rename */
+.tree-rename-input {
+  position: fixed;
+  z-index: 1200;
+  height: 24px;
+  padding: 2px 6px;
+  border: 1px solid #2f6fed;
+  border-radius: 4px;
+  background: #fff;
+  color: #1f2329;
+  font-family: inherit;
+  font-size: 12.5px;
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(47, 111, 237, 0.15);
+}
+
+/* heading colors in default-color submenu */
+.heading-color-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.heading-color-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.heading-color-label {
+  width: 70px;
+  font-size: 12.5px;
+  color: #4d4840;
+}
+
+.heading-color-row input[type='color'] {
+  width: 32px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #d8d0c1;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.heading-color-row code {
+  font-size: 11.5px;
+  color: #7a756c;
+}
+
+.color-subtabs .ant-tabs-nav {
+  margin-bottom: 14px;
+}
+
+/* settings color rows use the same ColorSplitControl as the toolbar */
+.setting-color-row {
+  margin-bottom: 18px;
+}
+
+.setting-color-row .setting-row {
+  margin-bottom: 4px;
+}
+
+.setting-color-code {
+  font-size: 11.5px;
+  color: #7a756c;
+}
+
+.color-split-compact .color-split-arrow {
+  border-left: none;
+  border-radius: 4px;
+}
+
+/* direct color swatches in settings */
+.settings-swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(6, 34px);
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.settings-swatch {
+  width: 34px;
+  height: 34px;
+  border: 1px solid rgba(31, 35, 41, 0.12);
+  border-radius: 6px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.settings-swatch.selected {
+  outline: 2px solid #2f6fed;
+  outline-offset: 2px;
+}
+
+.heading-color-trigger {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid rgba(31, 35, 41, 0.12);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: box-shadow 0.15s ease;
+}
+
+.heading-color-trigger:hover,
+.heading-color-trigger:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(47, 111, 237, 0.28);
+}
+
+.heading-swatch-row {
+  display: flex;
+  gap: 12px;
+  margin: 10px 0 14px;
+  flex-wrap: wrap;
+}
+
+.heading-swatch-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #5b564d;
+}
+
+.heading-swatch-item code {
+  font-size: 10px;
+  color: #8a857c;
+}
+
+.inline-color-custom {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: #5b564d;
+}
+
+.inline-color-custom input[type='color'] {
+  width: 32px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #d8d0c1;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.inline-color-custom code {
+  font-size: 11.5px;
+  color: #7a756c;
+}
+
+.inline-color-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+}
+
+/* custom color is a submenu of the palette */
+.custom-color-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 4px 9px;
+  border: 1px solid #d8d0c1;
+  border-radius: 4px;
+  background: #fbfaf8;
+  color: #5b564d;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.custom-color-trigger:hover {
+  border-color: #b9ad98;
+}
+
+.custom-color-trigger-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  border: 1px solid rgba(31, 35, 41, 0.12);
+}
+
+.custom-color-panel {
+  width: max-content;
+  min-width: 260px;
+  max-width: min(88vw, 360px);
+}
+
+.custom-color-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #5b564d;
+}
+
+.custom-color-input-row input[type='color'] {
+  width: 34px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid #d8d0c1;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.custom-color-input-row code {
+  font-size: 11.5px;
+  color: #7a756c;
+}
+
+.custom-color-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+/* ---------- code block header (language + copy) ---------- */
+
+.code-block-shell {
+  margin: 1em 0;
+  border: 1px solid #e8e3d9;
+  border-radius: 6px;
+  background: #f7f5f0;
+  overflow: hidden;
+}
+
+.code-block-header {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 4px 8px;
+  background: #f1eee7;
+  border-bottom: 1px solid #e8e3d9;
+}
+
+.code-language-select {
+  min-width: 104px;
+}
+
+.code-language-select .ant-select-selector {
+  height: 24px !important;
+  border-radius: 3px !important;
+  background: #fbfaf8 !important;
+  font-size: 11px !important;
+}
+
+.code-language-select .ant-select-selection-item {
+  line-height: 22px !important;
+}
+
+.mdynote-prosemirror .code-block-shell pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 14px 16px;
+}
+
+.mdynote-prosemirror .code-block-shell pre code {
+  display: block;
+  min-height: 1.6em;
+}
+
+/* ---------- plain text (.txt) editor ---------- */
+
+.plain-paper {
+  display: flex;
+  overflow: hidden;
+  max-width: 980px;
+}
+
+.plain-textarea {
+  display: block;
+  width: 100%;
+  height: calc(100vh - 180px);
+  min-height: 420px;
+  padding: 34px 42px 60px;
+  border: none;
+  outline: none;
+  resize: none;
+  background: #fff;
+  color: #1f2329;
+  font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  font-size: 13.5px;
+  line-height: 1.7;
+  tab-size: 4;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.plain-textarea::placeholder {
+  color: #b3ada2;
+}
+
+/* ---------- unsupported files in the tree ---------- */
+
+.tree-icon.file {
+  color: #a39a8a;
+}
+
+.sidebar .ant-tree .ant-tree-node-content-wrapper.ant-tree-node-selected:has(
+    .tree-title[data-tree-kind='file']
+  ) {
+  background: #fff6c9;
+  box-shadow: inset 0 0 0 1px #f0dfa0;
+}
+
+.sidebar
+  .ant-tree
+  .ant-tree-node-content-wrapper.ant-tree-node-selected
+  .tree-title[data-tree-kind='file'] {
+  color: #6b5a1e;
+}
+
+/* ---------- file tree: no switcher triangle, extra bottom breathing room ---------- */
+
+.sidebar {
+  --tree-row-height: 28px;
+}
+
+.sidebar-inner:focus,
+.sidebar-inner:focus-visible {
+  outline: none;
+}
+
+.sidebar .ant-tree-switcher {
+  display: none;
+}
+
+.sidebar .ant-tree {
+  padding-bottom: calc(var(--tree-row-height) * 2);
+}
+
+.tree-icon.folder.empty {
+  color: #c8bda9;
+}

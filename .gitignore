@@ -1,0 +1,47 @@
+# ---------- 依赖与本地缓存 ----------
+node_modules/
+.npm-cache/
+.home/
+# 装依赖的时候可能生成的其他缓存
+.pnpm-store/
+.yarn/
+
+# ---------- 构建产物 ----------
+dist/
+apps/desktop/src-tauri/target/
+*.tsbuildinfo
+# 打包时下载的 NSIS / WiX 工具链在 target/.tauri 里，已被上面一行覆盖
+
+# Tauri 生成的 ACL schema 缓存（每次 build 重新生成）
+apps/desktop/src-tauri/gen/schemas/
+# 注意：将来加 Android/iOS 时，src-tauri/gen/android、gen/apple 必须提交，
+# 所以这里只忽略 gen/schemas，不要整个 gen/ 忽略掉。
+
+# ---------- 编辑器 / 系统 ----------
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- 日志与 Python 缓存 ----------
+*.log
+__pycache__/
+*.pyc
+
+# ---------- 本机调试残留 ----------
+# headless Chrome / Edge 的临时 profile
+.chrome-tmp*/
+.tmp-chrome*/
+# 临时笔记区、临时打包目录
+.tmp-notebook/
+.packaging/
+coverage/
+
+# ---------- 按需开启 ----------
+# 如果把本仓库当成笔记区打开过，会生成机器本地状态；只想忽略状态、保留笔记就取消注释：
+# .mdynote/local/
+# 如果不想提交文档里的截图（README 引用了 research/ 下的图，默认要提交）：
+research/
+
+docs/

@@ -1,0 +1,120 @@
+import { invoke } from '@tauri-apps/api/core'
+
+export interface NotebookEntry {
+  path: string
+  name: string
+  title: string
+  kind: 'folder' | 'note' | 'file'
+  created: number
+  modified: number
+}
+
+export interface NotebookData {
+  root: string
+  name: string
+  entries: NotebookEntry[]
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+export async function pickFolder(): Promise<string | null> {
+  return invoke<string | null>('pick_folder')
+}
+
+export async function openNotebook(): Promise<NotebookData | null> {
+  return invoke<NotebookData | null>('open_notebook')
+}
+
+export async function createNotebook(parent: string, name: string): Promise<NotebookData> {
+  return invoke<NotebookData>('create_notebook', { parent, name })
+}
+
+export async function scanNotebook(root: string): Promise<NotebookData> {
+  return invoke<NotebookData>('scan_notebook', { root })
+}
+
+export async function readNote(root: string, path: string): Promise<string> {
+  return invoke<string>('read_note', { root, path })
+}
+
+/** 笔记文件的修改时间（毫秒），保存前用来检测是否被外部修改过。 */
+export async function readNoteModified(root: string, path: string): Promise<number> {
+  return invoke<number>('note_modified', { root, path })
+}
+
+export async function writeNote(root: string, path: string, content: string): Promise<void> {
+  await invoke('write_note', { root, path, content })
+}
+
+export async function createNoteFile(
+  root: string,
+  parent: string,
+  name: string,
+): Promise<NotebookEntry> {
+  return invoke<NotebookEntry>('create_note', { root, parent, name })
+}
+
+export async function createNoteFolder(
+  root: string,
+  parent: string,
+  name: string,
+): Promise<NotebookEntry> {
+  return invoke<NotebookEntry>('create_folder', { root, parent, name })
+}
+
+export async function revealNotebookPath(root: string, path: string): Promise<void> {
+  await invoke('reveal_path', { root, path })
+}
+
+export async function renameNotebookEntry(
+  root: string,
+  path: string,
+  name: string,
+): Promise<NotebookEntry> {
+  return invoke<NotebookEntry>('rename_entry', { root, path, name })
+}
+
+export interface MovedNoteLink {
+  /** 移动前笔记里的图片链接。 */
+  old: string
+  /** 移动后应使用的相对链接。 */
+  new: string
+  /** 图片相对笔记区根目录的路径。 */
+  workspace: string
+}
+
+export interface MovedNoteEntry {
+  entry: NotebookEntry
+  links: MovedNoteLink[]
+}
+
+export async function moveNotebookEntry(
+  root: string,
+  path: string,
+  targetFolder: string,
+): Promise<MovedNoteEntry> {
+  return invoke<MovedNoteEntry>('move_entry', { root, path, targetFolder })
+}
+
+export async function deleteNotebookEntry(root: string, path: string): Promise<void> {
+  await invoke('delete_entry', { root, path })
+}
+
+export async function readWorkspaceFile(root: string, path: string): Promise<string> {
+  return invoke<string>('read_workspace_file', { root, path })
+}
+
+export async function writeWorkspaceFile(
+  root: string,
+  path: string,
+  content: string,
+): Promise<void> {
+  await invoke('write_workspace_file', { root, path, content })
+}
+
+/** 关闭客户端：先由前端保存 ui-state，再让 Rust 直接退出进程。 */
+export async function exitApp(): Promise<void> {
+  await invoke('exit_app')
+}
