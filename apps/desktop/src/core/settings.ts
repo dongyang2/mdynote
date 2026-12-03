@@ -42,6 +42,8 @@ export interface AppSettings {
   showNonMarkdownFiles: boolean
   /** 文件目录是否显示 .txt 文件 */
   showTxtFiles: boolean
+  /** 是否为文件夹生成/使用 .mdynote-id 稳定 ID */
+  folderIdsEnabled: boolean
   /** 标签标题最大宽度（字）：标签随文字自适应，超过该宽度省略号截断 */
   tabMaxChars: number
   /** 窗口整体透明度，1 为不透明，0.4 为最透明（仅桌面客户端生效） */
@@ -66,6 +68,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   tabMode: 'stacked',
   showNonMarkdownFiles: true,
   showTxtFiles: true,
+  folderIdsEnabled: true,
   tabMaxChars: 9,
   windowOpacity: 1,
   shortcuts: DEFAULT_SHORTCUTS,
@@ -159,6 +162,7 @@ export function normalizeSettings(
     tabMode: input?.tabMode === 'single' ? 'single' : 'stacked',
     showNonMarkdownFiles: input?.showNonMarkdownFiles !== false,
     showTxtFiles: input?.showTxtFiles !== false,
+    folderIdsEnabled: input?.folderIdsEnabled !== false,
     tabMaxChars: clampTabMaxChars(input?.tabMaxChars),
     windowOpacity: clampWindowOpacity(input?.windowOpacity),
     shortcuts: normalizeShortcuts(input?.shortcuts),

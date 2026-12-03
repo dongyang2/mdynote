@@ -5,6 +5,7 @@ export interface NotebookEntry {
   name: string
   title: string
   kind: 'folder' | 'note' | 'file'
+  id?: string | null
   created: number
   modified: number
 }
@@ -42,6 +43,11 @@ export async function readNote(root: string, path: string): Promise<string> {
 /** 笔记文件的修改时间（毫秒），保存前用来检测是否被外部修改过。 */
 export async function readNoteModified(root: string, path: string): Promise<number> {
   return invoke<number>('note_modified', { root, path })
+}
+
+/** 笔记文件内容的 SHA-256，用来确认 mtime 变化是否真的改了内容。 */
+export async function readNoteHash(root: string, path: string): Promise<string> {
+  return invoke<string>('note_hash', { root, path })
 }
 
 export async function writeNote(root: string, path: string, content: string): Promise<void> {
@@ -98,6 +104,25 @@ export async function moveNotebookEntry(
   return invoke<MovedNoteEntry>('move_entry', { root, path, targetFolder })
 }
 
+export interface MovedFolderNote {
+  oldPath: string
+  newPath: string
+  links: MovedNoteLink[]
+}
+
+export interface MovedFolderEntry {
+  entry: NotebookEntry
+  notes: MovedFolderNote[]
+}
+
+export async function moveNotebookFolder(
+  root: string,
+  path: string,
+  targetFolder: string,
+): Promise<MovedFolderEntry> {
+  return invoke<MovedFolderEntry>('move_folder', { root, path, targetFolder })
+}
+
 export async function deleteNotebookEntry(root: string, path: string): Promise<void> {
   await invoke('delete_entry', { root, path })
 }
@@ -117,4 +142,9 @@ export async function writeWorkspaceFile(
 /** 关闭客户端：先由前端保存 ui-state，再让 Rust 直接退出进程。 */
 export async function exitApp(): Promise<void> {
   await invoke('exit_app')
+}
+
+/** 删除所有文件夹里的 .mdynote-id，返回删除数量。 */
+export async function removeFolderIds(root: string): Promise<number> {
+  return invoke<number>('remove_folder_ids', { root })
 }

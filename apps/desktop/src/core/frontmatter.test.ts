@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { joinFrontmatter, splitFrontmatter } from '../core/frontmatter'
+import { joinFrontmatter, splitFrontmatter, withFrontmatterId } from '../core/frontmatter'
 
 describe('frontmatter', () => {
   it('解析 title 和未知字段', () => {
@@ -26,5 +26,26 @@ describe('frontmatter', () => {
     const parsed = splitFrontmatter(text)
     expect(parsed.data).toEqual(data)
     expect(parsed.body).toBe('# body\n')
+  })
+})
+
+describe('withFrontmatterId', () => {
+  it('adds id without dropping existing fields', () => {
+    const next = withFrontmatterId('---\ntitle: demo\ntags:\n  - a\n---\n\n正文\n', 'id-1')
+    const parsed = splitFrontmatter(next)
+    expect(parsed.data.title).toBe('demo')
+    expect(parsed.data.tags).toEqual(['a'])
+    expect(parsed.data.id).toBe('id-1')
+    expect(parsed.body).toBe('正文\n')
+  })
+
+  it('creates frontmatter when the file has none', () => {
+    const next = withFrontmatterId('# 标题\n', 'id-2')
+    expect(next).toBe('---\nid: id-2\n---\n\n# 标题\n')
+  })
+
+  it('does not overwrite an existing id', () => {
+    const text = '---\nid: old\n---\n\n正文\n'
+    expect(withFrontmatterId(text, 'new')).toBe(text)
   })
 })

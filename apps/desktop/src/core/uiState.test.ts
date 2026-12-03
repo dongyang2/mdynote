@@ -25,3 +25,14 @@ describe('uiState', () => {
     expect(normalizeUiState({}).treeExpanded).toBeUndefined()
   })
 })
+
+describe('uiState sort memory', () => {
+  it('restores valid sort key/order and drops invalid values', () => {
+    expect(
+      normalizeUiState({ sortKey: 'name', sortOrder: 'asc' }),
+    ).toMatchObject({ sortKey: 'name', sortOrder: 'asc' })
+    expect(
+      normalizeUiState({ sortKey: 'bad', sortOrder: 'up' }),
+    ).not.toHaveProperty('sortKey')
+  })
+})

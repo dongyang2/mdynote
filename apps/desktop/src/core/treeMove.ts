@@ -16,6 +16,14 @@ export function ancestorFolders(path: string): string[] {
   return folders
 }
 
+/** 重命名输入框的初始值：Markdown 去掉后缀，和文件树显示逻辑一致。 */
+export function renameDraftFromPath(path: string): string {
+  const name = fileNameOf(path)
+  return /\.(?:md|markdown)$/i.test(name)
+    ? name.replace(/\.[^.]+$/, '')
+    : name
+}
+
 /** 相对路径的文件名。 */
 export function fileNameOf(path: string): string {
   const index = path.lastIndexOf('/')
@@ -64,6 +72,38 @@ export function resolveNoteDrop(
         ? hover.path
         : parentFolderOf(hover.path)
   return { folder, allowed: parentFolderOf(sourcePath) !== folder }
+}
+
+/**
+ * 展开状态里如果只有子文件夹、没有祖先文件夹，树重建时分支会表现成折叠。
+ * 恢复/重命名/移动文件夹时补齐祖先，保证展开状态自洽。
+ */
+export function withAncestorFolders(keys: string[]): string[] {
+  const result = new Set<string>()
+  for (const key of keys) {
+    for (const ancestor of ancestorFolders(key)) result.add(ancestor)
+    result.add(key)
+  }
+  return [...result]
+}
+
+/**
+ * 文件夹拖拽：不能移动到自身或自己的子文件夹里，其余规则和笔记一致。
+ */
+export function resolveMoveDrop(
+  sourcePath: string,
+  sourceKind: 'note' | 'folder',
+  hover: DropHover,
+): ResolvedNoteDrop {
+  const resolved = resolveNoteDrop(sourcePath, hover)
+  if (sourceKind !== 'folder') return resolved
+  if (
+    resolved.folder === sourcePath ||
+    resolved.folder.startsWith(`${sourcePath}/`)
+  ) {
+    return { folder: resolved.folder, allowed: false }
+  }
+  return resolved
 }
 
 /** 笔记在目标目录里的新路径。 */

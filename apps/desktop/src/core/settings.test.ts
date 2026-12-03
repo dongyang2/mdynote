@@ -91,4 +91,9 @@ describe('file tree visibility settings', () => {
     expect(settings.showNonMarkdownFiles).toBe(false)
     expect(settings.showTxtFiles).toBe(false)
   })
+
+  it('defaults folder IDs on and keeps an explicit off value', () => {
+    expect(normalizeSettings({}).folderIdsEnabled).toBe(true)
+    expect(normalizeSettings({ folderIdsEnabled: false }).folderIdsEnabled).toBe(false)
+  })
 })

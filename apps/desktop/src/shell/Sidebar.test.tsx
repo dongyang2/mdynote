@@ -218,12 +218,23 @@ describe('Sidebar 拖拽移动笔记', () => {
     expect(onMoveNote).not.toHaveBeenCalled()
   })
 
-  it('文件夹不能作为拖拽源', async () => {
+  it('文件夹可以拖到其他文件夹', async () => {
     const { onMoveNote } = await renderSidebar()
     await act(async () => {
       firePointer(findTitle('随笔'), 'pointerdown')
       firePointer(findTitle('归档'), 'pointermove', 10, 10)
       firePointer(findTitle('归档'), 'pointerup', 10, 10)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(onMoveNote).toHaveBeenCalledWith('随笔', '归档')
+  })
+
+  it('文件夹不能拖进自己或自己的子文件夹', async () => {
+    const { onMoveNote } = await renderSidebar()
+    await act(async () => {
+      firePointer(findTitle('随笔'), 'pointerdown')
+      firePointer(findTitle('第一篇：颜色与字号'), 'pointermove', 10, 10)
+      firePointer(findTitle('第一篇：颜色与字号'), 'pointerup', 10, 10)
       await new Promise((resolve) => setTimeout(resolve, 0))
     })
     expect(onMoveNote).not.toHaveBeenCalled()

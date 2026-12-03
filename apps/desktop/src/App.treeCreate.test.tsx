@@ -84,7 +84,7 @@ describe('新建文件/文件夹', () => {
     const input = await waitFor(() =>
       document.querySelector<HTMLInputElement>('.tree-rename-input'),
     )
-    expect(input.value).toBe('未命名.md')
+    expect(input.value).toBe('未命名')
     await waitFor(() => (document.activeElement === input ? input : null))
     expect(document.body.textContent).not.toContain('修改标题')
     expect(

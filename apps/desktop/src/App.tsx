@@ -24,6 +24,7 @@ import {
 import appIcon from './assets/app-icon.png'
 import { createExtensions } from './editor/extensions'
 import { Toolbar } from './editor/Toolbar'
+import { previewConflict, type ConflictPreview } from './core/diff'
 import { clearEditorContent, loadMarkdownContent } from './editor/content'
 import { TableOverlay } from './editor/TableOverlay'
 import {
@@ -56,12 +57,14 @@ import {
   WELCOME_PATH,
 } from './core/welcome'
 import { titleToFilename } from './core/title'
-import { joinFrontmatter, splitFrontmatter } from './core/frontmatter'
+import { FOLDER_ID_FILE, newStableId } from './core/ids'
+import { joinFrontmatter, splitFrontmatter, withFrontmatterId } from './core/frontmatter'
 import {
   ancestorFolders,
   hasPathConflict,
   nextNotePath,
   parentFolderOf as parentFolder,
+  withAncestorFolders,
 } from './core/treeMove'
 import {
   createNoteFile,
@@ -71,14 +74,18 @@ import {
   exitApp,
   isTauriRuntime,
   moveNotebookEntry,
+  moveNotebookFolder,
   openNotebook as openNotebookFolder,
   pickFolder,
   readNote,
+  readNoteHash,
   readNoteModified,
+  removeFolderIds,
   renameNotebookEntry,
   revealNotebookPath,
   scanNotebook,
   writeNote,
+  writeWorkspaceFile,
   type MovedNoteLink,
   type NotebookData,
 } from './core/notebook'
@@ -455,14 +462,19 @@ export default function App() {
   const plainDirtyRef = useRef(false)
   /** meta.yaml 有只更新了内存、还没落盘的改动。 */
   const metaDirtyRef = useRef(false)
-  /** 每篇笔记最后一次已知的磁盘 mtime，用来发现外部修改（Syncthing 等）。 */
+  /** 每篇笔记最后一次已知的磁盘 mtime（快速判断用）。 */
   const fileMtimeRef = useRef<Record<string, number>>({})
+  /** 每篇笔记最后一次已知的磁盘内容哈希（真正判定内容是否被改过）。 */
+  const fileHashRef = useRef<Record<string, string>>({})
   /** 正在等待用户处理的保存冲突（同一时间只处理一个）。 */
   const conflictPathRef = useRef('')
   const [saveConflict, setSaveConflict] = useState<{
     path: string
+    /** 我的版本（含 frontmatter，可直接写盘） */
     body: string
-    diskMtime: number
+    /** 磁盘版本（去掉 frontmatter 的正文） */
+    diskBody: string
+    diff: ConflictPreview | null
   } | null>(null)
   /** meta.yaml 的低频自动保存间隔：3 小时（远端 Syncthing 不用等手动保存）。 */
   const META_AUTOSAVE_INTERVAL = 3 * 60 * 60 * 1000
@@ -693,19 +705,22 @@ export default function App() {
     return writeMarkdownFile(path, content)
   }
 
+  /** 记录一篇笔记的磁盘基准：mtime（快速路径）+ 内容哈希（权威判定）。 */
+  const recordFileStamp = useCallback(async (root: string, path: string) => {
+    const [mtime, hash] = await Promise.all([
+      readNoteModified(root, path).catch(() => 0),
+      readNoteHash(root, path).catch(() => ''),
+    ])
+    if (mtime) fileMtimeRef.current[path] = mtime
+    if (hash) fileHashRef.current[path] = hash
+  }, [])
+
   const switchTo = useCallback(
     (path: string) => {
       if (!editor || path === activeRef.current) return
       // 预热过的笔记可能没有 mtime 基准，切进来时补一次（异步，失败忽略）
-      if (notebookRootRef.current && fileMtimeRef.current[path] === undefined) {
-        const root = notebookRootRef.current
-        void readNoteModified(root, path)
-          .then((mtime) => {
-            if (mtime && fileMtimeRef.current[path] === undefined) {
-              fileMtimeRef.current[path] = mtime
-            }
-          })
-          .catch(() => undefined)
+      if (notebookRootRef.current && fileHashRef.current[path] === undefined) {
+        void recordFileStamp(notebookRootRef.current, path).catch(() => undefined)
       }
       const oldPath = activeRef.current
       const oldIsPlain = oldPath ? isPlainTextPath(oldPath) : false
@@ -813,17 +828,26 @@ export default function App() {
 
   const syncMetaFromItems = (nextItems: WorkspaceItem[], persist = true) => {
     if (!notebookRoot) return
-    const previous = new Map(
+    const previousByPath = new Map(
       [...metaRef.current.folders, ...metaRef.current.notes].map((entry) => [
         entry.path,
         entry,
       ]),
     )
+    const previousById = new Map(
+      [...metaRef.current.folders, ...metaRef.current.notes]
+        .filter((entry) => entry.id)
+        .map((entry) => [entry.id as string, entry]),
+    )
     const folders = []
     const notes = []
     for (const item of nextItems) {
-      const old = previous.get(item.path)
+      const byPath = previousByPath.get(item.path)
+      const old =
+        (item.id ? previousById.get(item.id) : undefined) ??
+        (byPath?.id ? undefined : byPath)
       const entry = {
+        ...(item.id ? { id: item.id } : {}),
         path: item.path,
         created: old?.created || item.created,
         modified: item.modified,
@@ -852,8 +876,7 @@ export default function App() {
       if (notesRef.current[path] === undefined && notebookRootRef.current) {
         try {
           const raw = await readNote(notebookRootRef.current, path)
-          const mtime = await readNoteModified(notebookRootRef.current, path).catch(() => 0)
-          if (mtime) fileMtimeRef.current[path] = mtime
+          await recordFileStamp(notebookRootRef.current, path)
           if (isPlainTextPath(path)) {
             notesRef.current[path] = raw
             frontmatterRef.current[path] = {}
@@ -867,13 +890,12 @@ export default function App() {
           frontmatterRef.current[path] = {}
         }
       }
-      if (notebookRootRef.current && fileMtimeRef.current[path] === undefined) {
-        const mtime = await readNoteModified(notebookRootRef.current, path).catch(() => 0)
-        if (mtime) fileMtimeRef.current[path] = mtime
+      if (notebookRootRef.current && fileHashRef.current[path] === undefined) {
+        await recordFileStamp(notebookRootRef.current, path)
       }
       switchTo(path)
     },
-    [switchTo],
+    [recordFileStamp, switchTo],
   )
 
   const cacheExternalFile = (path: string, raw: string) => {
@@ -1013,6 +1035,139 @@ export default function App() {
     }, 0)
   }
 
+  const migrateStableIds = async (
+    root: string,
+    snapshot: WorkspaceItem[],
+    token: number,
+    includeFolders = true,
+  ) => {
+    const targets = snapshot.filter((item) => {
+      if (item.id) return false
+      if (item.kind === 'folder') return includeFolders
+      return item.kind === 'note' && /\.(md|markdown)$/i.test(item.path)
+    })
+    if (targets.length === 0) return
+    const updates: Array<{ path: string; kind: WorkspaceItem['kind']; id: string }> = []
+
+    for (let index = 0; index < targets.length; index += 8) {
+      const chunk = targets.slice(index, index + 8)
+      await Promise.all(
+        chunk.map(async (item) => {
+          const id = newStableId()
+          try {
+            if (item.kind === 'folder') {
+              await writeWorkspaceFile(root, `${item.path}/${FOLDER_ID_FILE}`, id)
+              updates.push({ path: item.path, kind: item.kind, id })
+              return
+            }
+            // 用户正在编辑时不要用磁盘旧内容覆盖正文；把 id 先放进 frontmatter 缓存，
+            // 下一次正常保存会一起写回。
+            if (item.path === activeRef.current && dirtyRef.current) {
+              updates.push({ path: item.path, kind: item.kind, id })
+              return
+            }
+            const raw = await readNote(root, item.path)
+            const next = withFrontmatterId(raw, id, true)
+            if (next === raw) {
+              try {
+                const existing = splitFrontmatter(raw).data.id
+                if (typeof existing === 'string' && existing) {
+                  updates.push({ path: item.path, kind: item.kind, id: existing })
+                }
+              } catch {
+                // 无法解析时留给下次扫描。
+              }
+              return
+            }
+            await writeNote(root, item.path, next)
+            updates.push({ path: item.path, kind: item.kind, id })
+          } catch (error) {
+            console.warn('分配稳定 ID 失败：', item.path, error)
+          }
+        }),
+      )
+      if (token !== notebookLoadTokenRef.current) return
+    }
+
+    if (updates.length === 0 || token !== notebookLoadTokenRef.current) return
+    const idByPath = new Map(updates.map((update) => [update.path, update.id]))
+    setItems((previous) =>
+      previous.map((item) =>
+        idByPath.has(item.path)
+          ? { ...item, id: idByPath.get(item.path) }
+          : item,
+      ),
+    )
+    for (const update of updates) {
+      if (update.kind !== 'note') continue
+      frontmatterRef.current[update.path] = {
+        ...(frontmatterRef.current[update.path] ?? {}),
+        id: update.id,
+      }
+    }
+    const applyIds = (entries: typeof metaRef.current.notes) =>
+      entries.map((entry) =>
+        idByPath.has(entry.path)
+          ? { ...entry, id: idByPath.get(entry.path) }
+          : entry,
+      )
+    metaRef.current = {
+      ...metaRef.current,
+      folders: applyIds(metaRef.current.folders),
+      notes: applyIds(metaRef.current.notes),
+    }
+    void saveNotebookMeta(root, metaRef.current).catch((error) => {
+      console.warn('保存稳定 ID 到 meta.yaml 失败：', error)
+    })
+  }
+
+  const ensureFolderIdFiles = async (
+    root: string,
+    snapshot: WorkspaceItem[],
+    token: number,
+    existingMarkers: Set<string> = new Set(),
+  ) => {
+    const folders = snapshot.filter((item) => item.kind === 'folder')
+    if (folders.length === 0) return
+    const updates: Array<{ path: string; id: string }> = []
+    for (let index = 0; index < folders.length; index += 8) {
+      const chunk = folders.slice(index, index + 8)
+      await Promise.all(
+        chunk.map(async (item) => {
+          if (existingMarkers.has(item.path) && item.id) return
+          const id = item.id ?? newStableId()
+          try {
+            await writeWorkspaceFile(root, `${item.path}/${FOLDER_ID_FILE}`, id)
+            if (!item.id) updates.push({ path: item.path, id })
+          } catch (error) {
+            console.warn('写入文件夹 ID 失败：', item.path, error)
+          }
+        }),
+      )
+      if (token !== notebookLoadTokenRef.current) return
+    }
+    if (updates.length === 0 || token !== notebookLoadTokenRef.current) return
+    const idByPath = new Map(updates.map((update) => [update.path, update.id]))
+    setItems((previous) =>
+      previous.map((item) =>
+        idByPath.has(item.path)
+          ? { ...item, id: idByPath.get(item.path) }
+          : item,
+      ),
+    )
+    metaRef.current = {
+      ...metaRef.current,
+      folders: metaRef.current.folders.map((entry) =>
+        idByPath.has(entry.path)
+          ? { ...entry, id: idByPath.get(entry.path) }
+          : entry,
+      ),
+    }
+    void saveNotebookMeta(root, metaRef.current).catch((error) => {
+      console.warn('保存文件夹 ID 到 meta.yaml 失败：', error)
+    })
+  }
+
   const applyNotebook = async (data: NotebookData) => {
     // 切换笔记区前，把上一份 meta 的待写改动落盘（低频自动保存兜底）
     if (
@@ -1041,12 +1196,27 @@ export default function App() {
     if (loadedUi?.outlineWidth !== undefined) {
       outlineResize.setWidth(loadedUi.outlineWidth)
     }
+    setSortKey(loadedUi?.sortKey ?? 'created')
+    setSortOrder(loadedUi?.sortOrder ?? 'desc')
     const merged = notebookItemsWithMeta(data, loadedMeta)
     const mapped = merged.items
     metaRef.current = merged.meta
     void saveNotebookMeta(data.root, merged.meta).catch((error) => {
       message.error(`保存 meta.yaml 失败：${String(error)}`)
     })
+    if (nextSettings.folderIdsEnabled) {
+      const markerPaths = new Set(
+        data.entries
+          .filter((entry) => entry.kind === 'folder' && entry.id)
+          .map((entry) => entry.path),
+      )
+      void ensureFolderIdFiles(data.root, mapped, token, markerPaths)
+    } else {
+      // 关闭时保留 meta 里的文件夹 id，重新开启可以复用同一个 id。
+      void removeFolderIds(data.root).catch((error) => {
+        console.warn('移除 .mdynote-id 失败：', error)
+      })
+    }
     const allFolderKeys = mapped
       .filter((item) => item.kind === 'folder')
       .map((item) => item.path)
@@ -1054,11 +1224,14 @@ export default function App() {
       loadedUi?.legacyVersion === true && nextSettings.defaultTreeCollapsed
     const collapseLegacyOutline =
       loadedUi?.legacyVersion === true && nextSettings.defaultOutlineCollapsed
+    const folderPathSet = new Set(allFolderKeys)
     setTreeExpandedKeys(
       collapseLegacyTree
         ? []
-        : loadedUi?.treeExpanded ??
-            (nextSettings.defaultTreeCollapsed ? [] : allFolderKeys),
+        : withAncestorFolders(
+            loadedUi?.treeExpanded ??
+              (nextSettings.defaultTreeCollapsed ? [] : allFolderKeys),
+          ).filter((path) => folderPathSet.has(path)),
     )
     const keptExternalOutline = Object.fromEntries(
       Object.entries(outlineCollapsed).filter(([path]) =>
@@ -1151,8 +1324,7 @@ export default function App() {
       const restoredIsPlain = isPlainTextPath(restoredActive)
       try {
         const raw = await readNote(data.root, restoredActive)
-        const mtime = await readNoteModified(data.root, restoredActive).catch(() => 0)
-        if (mtime) fileMtimeRef.current[restoredActive] = mtime
+        await recordFileStamp(data.root, restoredActive)
         if (token !== notebookLoadTokenRef.current) return
         if (restoredIsPlain) {
           notesRef.current[restoredActive] = raw
@@ -1227,6 +1399,8 @@ export default function App() {
     setPreview(isPlainTextPath(activeRef.current) ? '' : editor?.getMarkdown() ?? '')
     uiStateReadyRef.current = true
     message.success(`已打开笔记区「${data.name}」`)
+    // 后台给旧笔记/文件夹补稳定 ID；不阻塞首屏。
+    void migrateStableIds(data.root, mapped, token, false)
 
     // 后台预热搜索/切换所需正文，避免几百篇笔记时阻塞首屏。
     void (async () => {
@@ -1329,6 +1503,8 @@ export default function App() {
         ),
       ),
       treeExpanded: treeExpandedKeys,
+      sortKey,
+      sortOrder,
       outlineCollapsed: Object.fromEntries(
         Object.entries(outlineCollapsedRef.current).filter(([path]) =>
           isNotebookPath(path),
@@ -1339,6 +1515,16 @@ export default function App() {
     }
   }
   uiSnapshotRef.current = buildNotebookUiSnapshot
+
+  // 树展开/排序这种操作一发生就补一次写盘，避免用户点完马上关窗口时只靠 300ms 防抖。
+  const persistUiState = (overrides: Partial<NotebookUiState> = {}) => {
+    const root = notebookRootRef.current
+    if (!root || !uiStateReadyRef.current) return
+    void saveNotebookUiState(root, {
+      ...uiSnapshotRef.current(),
+      ...overrides,
+    }).catch(() => undefined)
+  }
 
   useEffect(() => {
     if (!notebookRoot || !uiStateReadyRef.current) return
@@ -1361,6 +1547,8 @@ export default function App() {
     openPaths,
     activePath,
     treeExpandedKeys,
+    sortKey,
+    sortOrder,
     sidebarResize.width,
     outlineResize.width,
     scrollTick,
@@ -1697,12 +1885,17 @@ export default function App() {
           .pop()!
           .replace(/\.md$/i, '')
         const entry = await createNoteFile(notebookRoot, parent, filename)
-        const item = entryToItem(entry)
+        const item = { ...entryToItem(entry), id: newStableId() }
         const nextItems = [...items, item]
         setItems(nextItems)
         syncMetaFromItems(nextItems)
         notesRef.current[item.path] = ''
-        frontmatterRef.current[item.path] = { title: '未命名' }
+        frontmatterRef.current[item.path] = { title: '未命名', id: item.id }
+        await writeNote(
+          notebookRoot,
+          item.path,
+          joinFrontmatter({ title: '未命名', id: item.id }, ''),
+        )
         switchTo(item.path)
         expandTreeForPath(item.path)
         requestRename(item.path)
@@ -1718,6 +1911,7 @@ export default function App() {
     const item: WorkspaceItem = {
       path,
       kind: 'note',
+      id: newStableId(),
       title: '未命名',
       created: now,
       modified: now,
@@ -1725,6 +1919,7 @@ export default function App() {
     }
     setItems((previous) => [...previous, item])
     notesRef.current[path] = body
+    frontmatterRef.current[path] = { title: '未命名', id: item.id }
     switchTo(path)
     expandTreeForPath(path)
     requestRename(path)
@@ -1743,10 +1938,17 @@ export default function App() {
           .split('/')
           .pop()!
         const entry = await createNoteFolder(notebookRoot, parent, folderName)
-        const item = entryToItem(entry)
+        const item = { ...entryToItem(entry), id: newStableId() }
         const nextItems = [...items, item]
         setItems(nextItems)
         syncMetaFromItems(nextItems)
+        if (settingsRef.current.folderIdsEnabled) {
+          await writeWorkspaceFile(
+            notebookRoot,
+            `${item.path}/${FOLDER_ID_FILE}`,
+            item.id as string,
+          )
+        }
         expandTreeForPath(item.path)
         requestRename(item.path)
       } catch (error) {
@@ -1759,7 +1961,14 @@ export default function App() {
     const now = instantString(Date.now())
     setItems((previous) => [
       ...previous,
-      { path, kind: 'folder', title: '新建文件夹', created: now, modified: now },
+      {
+        path,
+        kind: 'folder',
+        id: newStableId(),
+        title: '新建文件夹',
+        created: now,
+        modified: now,
+      },
     ])
     expandTreeForPath(path)
     requestRename(path)
@@ -1860,22 +2069,36 @@ export default function App() {
         raw = joinFrontmatter(frontmatter, body)
       }
       searchTextRef.current[path] = searchTextFor(path, body)
-      // 保存前比对磁盘 mtime：期间被 Syncthing 等外部程序改过就停下来问用户
+      // 冲突判定：mtime 只是快速路径；mtime 变了再用内容哈希确认是否真的改了内容。
       const expectedMtime = fileMtimeRef.current[path]
+      const expectedHash = fileHashRef.current[path]
       const diskMtime = await readNoteModified(notebookRoot, path).catch(() => 0)
       if (expectedMtime && diskMtime && diskMtime !== expectedMtime) {
-        if (autosaveTimerRef.current) {
-          window.clearTimeout(autosaveTimerRef.current)
-          autosaveTimerRef.current = null
+        const diskHash = await readNoteHash(notebookRoot, path).catch(() => '')
+        const changed = !expectedHash || !diskHash || diskHash !== expectedHash
+        if (changed) {
+          const diskRaw = await readNote(notebookRoot, path).catch(() => '')
+          const diskBody = plain ? diskRaw : splitFrontmatter(diskRaw).body
+          if (autosaveTimerRef.current) {
+            window.clearTimeout(autosaveTimerRef.current)
+            autosaveTimerRef.current = null
+          }
+          conflictPathRef.current = path
+          setSaveConflict({
+            path,
+            body: raw,
+            diskBody,
+            diff: previewConflict(body, diskBody),
+          })
+          return
         }
-        conflictPathRef.current = path
-        setSaveConflict({ path, body: raw, diskMtime })
-        return
+        // 内容没变（只是 mtime 变了）→ 更新基准继续保存
+        fileMtimeRef.current[path] = diskMtime
+        fileHashRef.current[path] = diskHash
       }
       try {
         await writeNote(notebookRoot, path, raw)
-        const afterMtime = await readNoteModified(notebookRoot, path).catch(() => 0)
-        if (afterMtime) fileMtimeRef.current[path] = afterMtime
+        await recordFileStamp(notebookRoot, path)
         if (plain) plainDirtyRef.current = false
         else dirtyRef.current = false
         const modified = instantString(Date.now())
@@ -1912,10 +2135,47 @@ export default function App() {
       if (editorRef.current) loadMarkdownContent(editorRef.current, body)
     }
     searchTextRef.current[path] = searchTextFor(path, body)
-    const mtime = await readNoteModified(root, path).catch(() => 0)
-    if (mtime) fileMtimeRef.current[path] = mtime
+    await recordFileStamp(root, path)
     dirtyRef.current = false
     plainDirtyRef.current = false
+  }
+
+  /** 把某个版本的正文另存为冲突副本，并加进文件树。 */
+  const writeConflictCopy = async (
+    path: string,
+    who: '我的' | '远端',
+    buildContent: (title: string) => string,
+  ): Promise<string> => {
+    const root = notebookRootRef.current
+    if (!root) return ''
+    const slash = path.lastIndexOf('/')
+    const dir = slash >= 0 ? path.slice(0, slash) : ''
+    const name = slash >= 0 ? path.slice(slash + 1) : path
+    const dot = name.lastIndexOf('.')
+    const base = dot > 0 ? name.slice(0, dot) : name
+    const ext = dot > 0 ? name.slice(dot) : '.md'
+    const stamp = instantString(Date.now())
+      .slice(0, 19)
+      .replace('T', ' ')
+      .replace(/:/g, '-')
+    const title = `${base}（冲突 ${who} ${stamp}）`
+    const copyPath = dir ? `${dir}/${title}${ext}` : `${title}${ext}`
+    await writeNote(root, copyPath, buildContent(title))
+    const now = instantString(Date.now())
+    const item: WorkspaceItem = {
+      path: copyPath,
+      kind: 'note',
+      title,
+      created: now,
+      modified: now,
+      body: '',
+    }
+    const nextItems = [...items, item]
+    notesRef.current[copyPath] = ''
+    searchTextRef.current[copyPath] = searchTextFor(copyPath, '')
+    setItems(nextItems)
+    syncMetaFromItems(nextItems)
+    return title
   }
 
   const resolveConflictOverwrite = async () => {
@@ -1927,8 +2187,7 @@ export default function App() {
     if (!root) return
     try {
       await writeNote(root, info.path, info.body)
-      const mtime = await readNoteModified(root, info.path).catch(() => 0)
-      if (mtime) fileMtimeRef.current[info.path] = mtime
+      await recordFileStamp(root, info.path)
       dirtyRef.current = false
       plainDirtyRef.current = false
       const modified = instantString(Date.now())
@@ -1958,7 +2217,8 @@ export default function App() {
     }
   }
 
-  const resolveConflictSaveCopy = async () => {
+  /** 保留磁盘版本，把我的版本另存副本并加载磁盘版本。 */
+  const resolveConflictSaveMine = async () => {
     const info = saveConflict
     if (!info) return
     const root = notebookRootRef.current
@@ -1966,38 +2226,40 @@ export default function App() {
     setSaveConflict(null)
     if (!root) return
     try {
-      const slash = info.path.lastIndexOf('/')
-      const dir = slash >= 0 ? info.path.slice(0, slash) : ''
-      const name = slash >= 0 ? info.path.slice(slash + 1) : info.path
-      const dot = name.lastIndexOf('.')
-      const base = dot > 0 ? name.slice(0, dot) : name
-      const ext = dot > 0 ? name.slice(dot) : '.md'
-      const stamp = instantString(Date.now())
-        .slice(0, 19)
-        .replace('T', ' ')
-        .replace(/:/g, '-')
-      const copyName = `${base}（冲突 ${stamp}）${ext}`
-      const copyPath = dir ? `${dir}/${copyName}` : copyName
-      await writeNote(root, copyPath, info.body)
-      const now = instantString(Date.now())
-      const item: WorkspaceItem = {
-        path: copyPath,
-        kind: 'note',
-        title: `${base}（冲突 ${stamp}）`,
-        created: now,
-        modified: now,
-        body: '',
-      }
-      const nextItems = [...items, item]
-      notesRef.current[copyPath] = ''
-      searchTextRef.current[copyPath] = searchTextFor(copyPath, '')
-      setItems(nextItems)
-      syncMetaFromItems(nextItems)
-      // 当前标签加载磁盘上的新版本，我的内容留在副本里
+      const title = await writeConflictCopy(info.path, '我的', () => info.body)
       await applyDiskVersion(root, info.path)
-      message.success(`已把我的版本另存为 ${copyName}，当前笔记加载磁盘版本`)
+      message.success(`已把我的版本另存为「${title}」，当前笔记加载磁盘版本`)
     } catch (error) {
       message.error(`另存冲突副本失败：${String(error)}`)
+    }
+  }
+
+  /** 保留我的版本，把磁盘（远端）版本另存副本。 */
+  const resolveConflictSaveTheirs = async () => {
+    const info = saveConflict
+    if (!info) return
+    const root = notebookRootRef.current
+    conflictPathRef.current = ''
+    setSaveConflict(null)
+    if (!root) return
+    try {
+      const plain = isPlainTextPath(info.path)
+      const title = await writeConflictCopy(info.path, '远端', (copyTitle) =>
+        plain ? info.diskBody : joinFrontmatter({ title: copyTitle }, info.diskBody),
+      )
+      await writeNote(root, info.path, info.body)
+      await recordFileStamp(root, info.path)
+      dirtyRef.current = false
+      plainDirtyRef.current = false
+      const modified = instantString(Date.now())
+      const nextItems = items.map((item) =>
+        item.path === info.path ? { ...item, modified } : item,
+      )
+      setItems(nextItems)
+      syncMetaFromItems(nextItems)
+      message.success(`远端版本已另存为「${title}」，当前笔记保留你的版本`)
+    } catch (error) {
+      message.error(`另存远端版本失败：${String(error)}`)
     }
   }
 
@@ -2241,13 +2503,15 @@ export default function App() {
       })
       setItems(nextItems)
       syncMetaFromItems(nextItems)
-      setTreeExpandedKeys((previous) =>
-        previous.map((key) =>
+      const remappedExpanded = withAncestorFolders(
+        treeExpandedKeys.map((key) =>
           key === oldPath || key.startsWith(`${oldPath}/`)
             ? `${newPath}${key.slice(oldPath.length)}`
             : key,
         ),
       )
+      setTreeExpandedKeys(remappedExpanded)
+      persistUiState({ treeExpanded: remappedExpanded })
       setOutlineCollapsed((previous) => {
         const next: Record<string, string[]> = {}
         for (const [key, value] of Object.entries(previous)) {
@@ -2346,56 +2610,80 @@ export default function App() {
     options: { recordHistory?: boolean; undo?: boolean } = {},
   ): Promise<boolean> => {
     const item = items.find((candidate) => candidate.path === path)
-    if (!item || item.kind !== 'note') return false
+    if (!item || (item.kind !== 'note' && item.kind !== 'folder')) return false
     if (parentFolder(path) === targetFolder) return false
     const nextPath = nextNotePath(path, targetFolder)
     if (hasPathConflict(items, path, nextPath)) {
-      message.error('目标文件夹已有同名文件')
+      message.error(
+        item.kind === 'folder'
+          ? '目标文件夹已有同名文件夹'
+          : '目标文件夹已有同名文件',
+      )
       return false
     }
     if (movingPathRef.current) return false
 
+    const movingFolder = item.kind === 'folder'
+    const containsActive = () =>
+      activeRef.current === path || activeRef.current.startsWith(`${path}/`)
+
     try {
       // 移动前先落盘未保存正文，后端改写图片链接时以磁盘内容为准。
       // 这一步只在拖放结束时执行一次，不在拖拽过程中做任何计算。
-      if (activeRef.current === path && dirtyRef.current) {
+      if (containsActive() && dirtyRef.current) {
         if (autosaveTimerRef.current) {
           window.clearTimeout(autosaveTimerRef.current)
           autosaveTimerRef.current = null
         }
         await saveCurrent(true)
       }
-      if (activeRef.current === path && autosaveTimerRef.current) {
+      if (containsActive() && autosaveTimerRef.current) {
         window.clearTimeout(autosaveTimerRef.current)
         autosaveTimerRef.current = null
       }
 
       movingPathRef.current = path
       let finalPath = nextPath
-      let links: MovedNoteLink[] = []
+      const linksByNote = new Map<string, MovedNoteLink[]>()
       if (notebookRoot && isTauriRuntime()) {
-        const result = await moveNotebookEntry(notebookRoot, path, targetFolder)
-        finalPath = result.entry.path
-        links = result.links
+        if (movingFolder) {
+          const result = await moveNotebookFolder(notebookRoot, path, targetFolder)
+          finalPath = result.entry.path
+          for (const note of result.notes) {
+            linksByNote.set(note.oldPath, note.links)
+          }
+        } else {
+          const result = await moveNotebookEntry(notebookRoot, path, targetFolder)
+          finalPath = result.entry.path
+          linksByNote.set(path, result.links)
+        }
       }
-      const changedLinks = links.filter((link) => link.old !== link.new)
 
-      const nextItems = items.map((candidate) =>
-        candidate.path === path
-          ? { ...candidate, path: finalPath, modified: instantString(Date.now()) }
-          : candidate,
-      )
+      const remapPath = (candidate: string) =>
+        candidate === path || candidate.startsWith(`${path}/`)
+          ? `${finalPath}${candidate.slice(path.length)}`
+          : candidate
+
+      const nextItems = items.map((candidate) => ({
+        ...candidate,
+        path: remapPath(candidate.path),
+        modified:
+          candidate.path === path ? instantString(Date.now()) : candidate.modified,
+      }))
       setItems(nextItems)
       syncMetaFromItems(nextItems)
-      if (targetFolder) {
-        setTreeExpandedKeys((previous) =>
-          previous.includes(targetFolder) ? previous : [...previous, targetFolder],
-        )
+      if (movingFolder) {
+        const nextExpanded = withAncestorFolders(treeExpandedKeys.map(remapPath))
+        if (targetFolder && !nextExpanded.includes(targetFolder)) {
+          nextExpanded.push(targetFolder)
+        }
+        setTreeExpandedKeys(nextExpanded)
+        persistUiState({ treeExpanded: nextExpanded })
       }
       setOutlineCollapsed((previous) => {
         const next: Record<string, string[]> = {}
         for (const [key, value] of Object.entries(previous)) {
-          next[key === path ? finalPath : key] = value
+          next[remapPath(key)] = value
         }
         return next
       })
@@ -2406,34 +2694,38 @@ export default function App() {
       cursorByPathRef.current = remapRecord(cursorByPathRef.current, path, finalPath)
       scrollByPathRef.current = remapRecord(scrollByPathRef.current, path, finalPath)
       if (notebookRoot) {
-        delete imageRefsSignatureRef.current[`${notebookRoot}::${path}`]
+        for (const oldNote of linksByNote.keys()) {
+          delete imageRefsSignatureRef.current[`${notebookRoot}::${oldNote}`]
+        }
       }
 
       // 已打开过的笔记在内存里还留着旧相对链接；按后端返回的差异同步缓存，
       // 下次切换标签/自动保存时不会把旧链接写回新位置。
-      if (changedLinks.length > 0) {
-        const cached = notesRef.current[finalPath]
-        if (cached !== undefined) {
-          let next = cached
-          for (const link of changedLinks) {
-            next = replaceImageLinkInMarkdown(next, link.old, link.new)
-          }
-          if (next !== cached) {
-            notesRef.current[finalPath] = next
-            searchTextRef.current[finalPath] = searchTextFor(finalPath, next)
-          }
+      for (const [oldNote, links] of linksByNote) {
+        const newNote = remapPath(oldNote)
+        const cached = notesRef.current[newNote]
+        if (cached === undefined) continue
+        let next = cached
+        for (const link of links) {
+          next = replaceImageLinkInMarkdown(next, link.old, link.new)
+        }
+        if (next !== cached) {
+          notesRef.current[newNote] = next
+          searchTextRef.current[newNote] = searchTextFor(newNote, next)
         }
       }
 
-      setOpenPaths((previous) =>
-        previous.map((candidate) => (candidate === path ? finalPath : candidate)),
-      )
-      if (activeRef.current === path) {
-        activeRef.current = finalPath
-        setActivePath(finalPath)
+      setOpenPaths((previous) => previous.map(remapPath))
+      const oldActive = activeRef.current
+      if (oldActive === path || oldActive.startsWith(`${path}/`)) {
+        const mapped = remapPath(oldActive)
+        activeRef.current = mapped
+        setActivePath(mapped)
         const current = editorRef.current
-        if (current && !current.isDestroyed) {
-          for (const link of changedLinks) {
+        const links = linksByNote.get(oldActive)
+        if (current && !current.isDestroyed && links) {
+          for (const link of links) {
+            if (link.old === link.new) continue
             current.commands.command(({ tr, state }) => {
               state.doc.descendants((node, position) => {
                 if (node.type.name === 'image' && node.attrs.src === link.old) {
@@ -2448,6 +2740,7 @@ export default function App() {
           }
         }
       }
+
       if (options.recordHistory !== false) {
         const record: TreeMoveRecord = { from: path, to: finalPath }
         const nextHistory = [...moveHistoryRef.current, record].slice(-100)
@@ -2474,7 +2767,7 @@ export default function App() {
     const record = moveHistoryRef.current[moveHistoryRef.current.length - 1]
     if (!record || movingPathRef.current) return
     const item = items.find((candidate) => candidate.path === record.to)
-    if (!item || item.kind !== 'note') {
+    if (!item || (item.kind !== 'note' && item.kind !== 'folder')) {
       const nextHistory = moveHistoryRef.current.slice(0, -1)
       moveHistoryRef.current = nextHistory
       setMoveHistory(nextHistory)
@@ -2694,6 +2987,28 @@ export default function App() {
   }, [settings.windowOpacity])
 
   const changeSettings = (patch: Partial<AppSettings>) => {
+    if (
+      patch.folderIdsEnabled !== undefined &&
+      patch.folderIdsEnabled !== settingsRef.current.folderIdsEnabled
+    ) {
+      const root = notebookRootRef.current
+      if (root) {
+        if (patch.folderIdsEnabled) {
+          // 复用 meta 里已有的文件夹 id 重建 marker；没有 id 的才生成新 id。
+          void ensureFolderIdFiles(
+            root,
+            itemsRef.current,
+            notebookLoadTokenRef.current,
+            new Set(),
+          )
+        } else {
+          // 只删 marker，保留 meta 里的文件夹 id，方便以后重新开启时复用。
+          void removeFolderIds(root).catch((error) => {
+            console.warn('移除 .mdynote-id 失败：', error)
+          })
+        }
+      }
+    }
     if (patch.defaultTreeCollapsed !== undefined) {
       setTreeExpandedKeys(
         patch.defaultTreeCollapsed
@@ -2923,16 +3238,24 @@ export default function App() {
             <Sidebar
               key={notebookRoot || 'mock'}
               expandedKeys={treeExpandedKeys}
-              onExpandedKeysChange={setTreeExpandedKeys}
+              onExpandedKeysChange={(keys) => {
+                setTreeExpandedKeys(keys)
+                persistUiState({ treeExpanded: keys })
+              }}
               treeData={treeData}
               items={visibleTreeItems}
               activePath={activePath}
               sortKey={sortKey}
               sortOrder={sortOrder}
-              onSortKeyChange={setSortKey}
-              onSortOrderToggle={() =>
-                setSortOrder((previous) => (previous === 'asc' ? 'desc' : 'asc'))
-              }
+              onSortKeyChange={(key) => {
+                setSortKey(key)
+                persistUiState({ sortKey: key })
+              }}
+              onSortOrderToggle={() => {
+                const next = sortOrder === 'asc' ? 'desc' : 'asc'
+                setSortOrder(next)
+                persistUiState({ sortOrder: next })
+              }}
               onOpen={openNote}
               onGlobalSearch={() => setGlobalSearchOpen(true)}
               onNewNote={createNote}
@@ -3246,12 +3569,16 @@ export default function App() {
         <Modal
           open={Boolean(saveConflict)}
           title="磁盘上的笔记已被外部修改"
+          width={680}
           closable={false}
           maskClosable={false}
           keyboard={false}
           footer={[
-            <Button key="copy" onClick={() => void resolveConflictSaveCopy()}>
-              另存为冲突副本
+            <Button key="mine" onClick={() => void resolveConflictSaveMine()}>
+              保存我的版本为副本
+            </Button>,
+            <Button key="theirs" onClick={() => void resolveConflictSaveTheirs()}>
+              保存远端版本为副本
             </Button>,
             <Button key="reload" onClick={() => void resolveConflictReload()}>
               加载磁盘版本
@@ -3273,8 +3600,38 @@ export default function App() {
             这篇笔记在你编辑期间被其他程序修改过（例如 Syncthing 同步过来的新版本）。
             为避免覆盖别人的改动，自动保存已暂停。
           </p>
-          <p style={{ marginBottom: 0 }}>
-            「另存为冲突副本」会把你的内容存成一个新文件，并把当前标签切换到磁盘上的新版本。
+          {saveConflict?.diff ? (
+            <div className="conflict-diff">
+              <div className="conflict-diff-title">
+                从第 {saveConflict.diff.startLine} 行开始不同
+              </div>
+              <div className="conflict-diff-row">
+                <span className="conflict-diff-label">我的版本</span>
+                <pre>
+                  {saveConflict.diff.mine.length > 0
+                    ? saveConflict.diff.mine.join('\n')
+                    : '（这一段没有内容）'}
+                  {saveConflict.diff.mineRemaining > 0
+                    ? `\n…还有 ${saveConflict.diff.mineRemaining} 行`
+                    : ''}
+                </pre>
+              </div>
+              <div className="conflict-diff-row">
+                <span className="conflict-diff-label">磁盘版本</span>
+                <pre>
+                  {saveConflict.diff.theirs.length > 0
+                    ? saveConflict.diff.theirs.join('\n')
+                    : '（这一段没有内容）'}
+                  {saveConflict.diff.theirsRemaining > 0
+                    ? `\n…还有 ${saveConflict.diff.theirsRemaining} 行`
+                    : ''}
+                </pre>
+              </div>
+            </div>
+          ) : null}
+          <p style={{ margin: '10px 0 0' }}>
+            「保存我的版本为副本」：把我的内容存成新文件，当前笔记加载磁盘版本；
+            「保存远端版本为副本」：保留我的内容，把磁盘内容存成新文件。
           </p>
         </Modal>
 
@@ -3294,6 +3651,7 @@ export default function App() {
           onClose={() => setSettingsOpen(false)}
           initialTab={
             settingsParam === 'colors' ||
+            settingsParam === 'filesystem' ||
             settingsParam === 'ui' ||
             settingsParam === 'shortcuts' ||
             settingsParam === 'layout'

@@ -1,3 +1,4 @@
+import type { TreeSortKey, TreeSortOrder } from './mockWorkspace'
 import { readWorkspaceFile, writeWorkspaceFile } from './notebook'
 
 export const UI_STATE_PATH = '.mdynote/local/ui-state.json'
@@ -13,6 +14,9 @@ export interface NotebookUiState {
   treeExpanded?: string[]
   /** 每篇笔记的大纲折叠项，key 是笔记相对路径。 */
   outlineCollapsed: Record<string, string[]>
+  /** 文件树排序方式，按笔记区记忆。 */
+  sortKey?: TreeSortKey
+  sortOrder?: TreeSortOrder
   /** 面板宽度也属于界面记忆。 */
   sidebarWidth?: number
   outlineWidth?: number
@@ -68,6 +72,14 @@ export function normalizeUiState(input: unknown): NotebookUiState {
     treeExpanded: Array.isArray(record.treeExpanded)
       ? normalizeStringArray(record.treeExpanded)
       : undefined,
+    ...(record.sortKey === 'created' ||
+    record.sortKey === 'modified' ||
+    record.sortKey === 'name'
+      ? { sortKey: record.sortKey }
+      : {}),
+    ...(record.sortOrder === 'asc' || record.sortOrder === 'desc'
+      ? { sortOrder: record.sortOrder }
+      : {}),
     outlineCollapsed: normalizeStringArrayRecord(record.outlineCollapsed),
     sidebarWidth:
       typeof record.sidebarWidth === 'number' && Number.isFinite(record.sidebarWidth)

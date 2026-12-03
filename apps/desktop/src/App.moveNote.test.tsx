@@ -226,3 +226,47 @@ describe('文件树撤销移动', () => {
     expect(treeTitle('归档/第一篇.md')).toBeNull()
   })
 })
+
+describe('文件树拖拽移动文件夹', () => {
+  it('把文件夹拖进另一个文件夹并同步标签和活动路径', async () => {
+    await mountApp()
+    await act(async () => {
+      firePointer(treeTitle('随笔')!, 'pointerdown')
+      firePointer(treeTitle('归档')!, 'pointermove', 10, 10)
+      firePointer(treeTitle('归档')!, 'pointerup', 10, 10)
+      await new Promise((resolve) => setTimeout(resolve, 40))
+    })
+
+    expect(treeTitle('归档/随笔')).not.toBeNull()
+    expect(treeTitle('归档/随笔/第一篇.md')).not.toBeNull()
+    expect(
+      container!.querySelector('.tab[data-tab-path="归档/随笔/第一篇.md"]'),
+    ).not.toBeNull()
+    expect(
+      container!.querySelector('.tab[data-tab-path="随笔/第一篇.md"]'),
+    ).toBeNull()
+  })
+
+  it('Ctrl+Z 撤销文件夹移动，恢复原路径', async () => {
+    await mountApp()
+    await act(async () => {
+      firePointer(treeTitle('随笔')!, 'pointerdown')
+      firePointer(treeTitle('归档')!, 'pointermove', 10, 10)
+      firePointer(treeTitle('归档')!, 'pointerup', 10, 10)
+      await new Promise((resolve) => setTimeout(resolve, 40))
+    })
+    expect(treeTitle('归档/随笔')).not.toBeNull()
+
+    const pane = container!.querySelector<HTMLElement>('.sidebar-inner')!
+    await act(async () => {
+      pane.focus()
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 60))
+    })
+    expect(treeTitle('随笔')).not.toBeNull()
+    expect(treeTitle('归档/随笔')).toBeNull()
+    expect(treeTitle('随笔/第一篇.md')).not.toBeNull()
+  })
+})

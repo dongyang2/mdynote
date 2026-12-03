@@ -410,7 +410,7 @@ function InterfacePane({
 
       <div className="setting-title">标签栏</div>
       <div className="setting-desc">
-        IDEA 式：标签多了自动换行，多行堆叠。Chrome 式：始终一行，标题不断压缩。
+        IDE 式：标签多了自动换行，多行堆叠。浏览器 式：始终一行，标题不断压缩。
       </div>
       <div className="setting-row">
         <span className="setting-label">布局</span>
@@ -500,7 +500,38 @@ function InterfacePane({
 
       <Divider style={{ margin: '18px 0 14px' }} />
 
-      <div className="setting-title">文件目录</div>
+      <div className="setting-title">默认布局</div>
+      <div className="setting-desc">
+        分别设置文件目录和大纲在新笔记区、首次打开时是否全部折叠；已有布局记录不会被覆盖。
+      </div>
+      <div className="setting-row">
+        <span className="setting-label">文件目录默认全部折叠</span>
+        <Switch
+          checked={settings.defaultTreeCollapsed}
+          onChange={(checked) => onChange({ defaultTreeCollapsed: checked })}
+        />
+      </div>
+      <div className="setting-row">
+        <span className="setting-label">大纲默认全部折叠</span>
+        <Switch
+          checked={settings.defaultOutlineCollapsed}
+          onChange={(checked) => onChange({ defaultOutlineCollapsed: checked })}
+        />
+      </div>
+    </div>
+  )
+}
+
+function FileSystemPane({
+  settings,
+  onChange,
+}: {
+  settings: AppSettings
+  onChange: (patch: Partial<AppSettings>) => void
+}) {
+  return (
+    <div className="setting-block">
+      <div className="setting-title">文件显示</div>
       <div className="setting-desc">
         控制左栏显示哪些文件；Markdown 笔记始终显示，隐藏的文件仍可通过标签页和全局搜索使用。
       </div>
@@ -521,23 +552,16 @@ function InterfacePane({
 
       <Divider style={{ margin: '18px 0 14px' }} />
 
-      <div className="setting-title">默认布局</div>
+      <div className="setting-title">文件夹 ID</div>
+      <div className="setting-row">
+        <span className="setting-label">使用文件夹稳定 ID</span>
+        <Switch
+          checked={settings.folderIdsEnabled}
+          onChange={(checked) => onChange({ folderIdsEnabled: checked })}
+        />
+      </div>
       <div className="setting-desc">
-        分别设置文件目录和大纲在新笔记区、首次打开时是否全部折叠；已有布局记录不会被覆盖。
-      </div>
-      <div className="setting-row">
-        <span className="setting-label">文件目录默认全部折叠</span>
-        <Switch
-          checked={settings.defaultTreeCollapsed}
-          onChange={(checked) => onChange({ defaultTreeCollapsed: checked })}
-        />
-      </div>
-      <div className="setting-row">
-        <span className="setting-label">大纲默认全部折叠</span>
-        <Switch
-          checked={settings.defaultOutlineCollapsed}
-          onChange={(checked) => onChange({ defaultOutlineCollapsed: checked })}
-        />
+        关闭后，文件夹内不再生成 `.mdynote-id`；同时，在系统文件管理器中移动文件夹后，该文件夹的创建时间将被刷新。
       </div>
     </div>
   )
@@ -762,6 +786,11 @@ export function SettingsModal({
             key: 'ui',
             label: '界面',
             children: <InterfacePane settings={settings} onChange={onChange} />,
+          },
+          {
+            key: 'filesystem',
+            label: '文件系统',
+            children: <FileSystemPane settings={settings} onChange={onChange} />,
           },
           {
             key: 'colors',

@@ -11,13 +11,15 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 mod image_index;
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 struct NotebookEntry {
   path: String,
   name: String,
   title: String,
   kind: String,
+  /// 稳定 ID：Markdown 来自 frontmatter，文件夹来自 .mdynote-id，其他文件为空。
+  id: Option<String>,
   created: u64,
   modified: u64,
 }
@@ -86,6 +88,21 @@ struct MovedNote {
   links: Vec<MovedNoteLink>,
 }
 
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct MovedFolderNote {
+  old_path: String,
+  new_path: String,
+  links: Vec<MovedNoteLink>,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct MovedFolder {
+  entry: NotebookEntry,
+  notes: Vec<MovedFolderNote>,
+}
+
 fn millis(time: std::io::Result<SystemTime>) -> u64 {
   time
     .ok()
@@ -134,6 +151,35 @@ fn frontmatter_title(path: &Path) -> Option<String> {
   None
 }
 
+fn frontmatter_id(path: &Path) -> Option<String> {
+  if !is_markdown_file(path) {
+    return None;
+  }
+  let text = fs::read_to_string(path).ok()?;
+  let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+  let rest = text.strip_prefix("---")?;
+  let end = rest.find("\n---")?;
+  for line in rest[..end].lines() {
+    if let Some(value) = line.strip_prefix("id:") {
+      let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+      if !value.is_empty() {
+        return Some(value.to_string());
+      }
+    }
+  }
+  None
+}
+
+fn folder_id(path: &Path) -> Option<String> {
+  let value = fs::read_to_string(path.join(".mdynote-id")).ok()?;
+  let value = value.trim();
+  if value.is_empty() {
+    None
+  } else {
+    Some(value.to_string())
+  }
+}
+
 fn entry_for(path: &Path, root: &Path, kind: &str) -> NotebookEntry {
   let metadata = fs::metadata(path).ok();
   let name = path
@@ -170,6 +216,13 @@ fn entry_for(path: &Path, root: &Path, kind: &str) -> NotebookEntry {
     .as_ref()
     .map(|value| millis(value.modified()))
     .unwrap_or(0);
+  let id = if kind == "folder" {
+    folder_id(path)
+  } else if kind == "note" {
+    frontmatter_id(path)
+  } else {
+    None
+  };
 
   NotebookEntry {
     path: path
@@ -180,6 +233,7 @@ fn entry_for(path: &Path, root: &Path, kind: &str) -> NotebookEntry {
     name,
     title,
     kind: kind.to_string(),
+    id,
     created,
     modified,
   }
@@ -1180,6 +1234,137 @@ fn rename_entry(root: String, path: String, name: String) -> Result<NotebookEntr
   Ok(entry_for(&target, Path::new(&root), kind))
 }
 
+fn collect_note_files(current: &Path, result: &mut Vec<PathBuf>) -> Result<(), String> {
+  let directory = fs::read_dir(current).map_err(|error| format!("读取目录失败：{error}"))?;
+  for item in directory {
+    let path = item
+      .map_err(|error| format!("读取目录项失败：{error}"))?
+      .path();
+    if path.is_dir() {
+      collect_note_files(&path, result)?;
+    } else if path.is_file() {
+      result.push(path);
+    }
+  }
+  Ok(())
+}
+
+#[tauri::command]
+fn move_folder(
+  root: String,
+  path: String,
+  target_folder: String,
+) -> Result<MovedFolder, String> {
+  let root_path = fs::canonicalize(&root).map_err(|error| format!("笔记区不可访问：{error}"))?;
+  let source = safe_join(&root, &path)?;
+  if !source.is_dir() {
+    return Err("只能拖动文件夹".into());
+  }
+  let target_directory = safe_join(&root, &target_folder)?;
+  if !target_directory.is_dir() {
+    return Err("目标不是文件夹".into());
+  }
+  if target_directory == source || target_directory.starts_with(&source) {
+    return Err("不能把文件夹移动到它自己或子文件夹里".into());
+  }
+  let folder_name = source
+    .file_name()
+    .ok_or("文件夹没有名称")?
+    .to_os_string();
+  let target = target_directory.join(folder_name);
+  let old_folder_path = path.replace('\\', "/");
+  if target == source {
+    return Ok(MovedFolder {
+      entry: entry_for(&source, &root_path, "folder"),
+      notes: Vec::new(),
+    });
+  }
+  if target.exists() {
+    return Err("目标文件夹已有同名文件夹".into());
+  }
+
+  fs::rename(&source, &target).map_err(|error| format!("移动文件夹失败：{error}"))?;
+  let new_folder_path = target
+    .strip_prefix(&root_path)
+    .map_err(|_| "目标路径不在笔记区内".to_string())?
+    .to_string_lossy()
+    .replace('\\', "/");
+
+  let mut files = Vec::new();
+  if let Err(error) = collect_note_files(&target, &mut files) {
+    log::warn!("移动文件夹后读取内容失败：{error}");
+  }
+  let mut notes = Vec::new();
+  for file in files {
+    if !is_note_file(&file) {
+      continue;
+    }
+    let relative = match file.strip_prefix(&target) {
+      Ok(value) => value.to_string_lossy().replace('\\', "/"),
+      Err(_) => continue,
+    };
+    let old_note_path = format!("{old_folder_path}/{relative}");
+    let new_note_path = format!("{new_folder_path}/{relative}");
+    let mut links = Vec::new();
+    if is_markdown_file(&file) {
+      match rewrite_note_image_links(&root_path, &old_note_path, &new_note_path) {
+        Ok(moved) => {
+          let pairs: Vec<(String, String)> = moved
+            .iter()
+            .map(|link| (link.workspace.clone(), link.new.clone()))
+            .collect();
+          if let Err(error) = image_index::move_note_references(
+            &root_path,
+            &old_note_path,
+            &new_note_path,
+            &pairs,
+          ) {
+            log::warn!("移动文件夹后同步图片索引失败：{error}");
+          }
+          links = moved;
+        }
+        Err(error) => log::warn!("移动文件夹后更新图片链接失败：{error}"),
+      }
+    }
+    notes.push(MovedFolderNote {
+      old_path: old_note_path,
+      new_path: new_note_path,
+      links,
+    });
+  }
+
+  Ok(MovedFolder {
+    entry: entry_for(&target, &root_path, "folder"),
+    notes,
+  })
+}
+
+fn remove_folder_ids_in(current: &Path) -> u32 {
+  let Ok(directory) = fs::read_dir(current) else {
+    return 0;
+  };
+  let mut removed = 0;
+  for item in directory.flatten() {
+    let path = item.path();
+    let name = item.file_name().to_string_lossy().to_string();
+    if path.is_dir() {
+      if name.starts_with('.') || name == "node_modules" || name == "target" {
+        continue;
+      }
+      removed += remove_folder_ids_in(&path);
+    } else if name == ".mdynote-id" && fs::remove_file(&path).is_ok() {
+      removed += 1;
+    }
+  }
+  removed
+}
+
+#[tauri::command]
+fn remove_folder_ids(root: String) -> Result<u32, String> {
+  let root_path = fs::canonicalize(&root).map_err(|error| format!("笔记区不可访问：{error}"))?;
+  Ok(remove_folder_ids_in(&root_path))
+}
+
 #[tauri::command]
 fn move_entry(root: String, path: String, target_folder: String) -> Result<MovedNote, String> {
   let root_path = fs::canonicalize(&root).map_err(|error| format!("笔记区不可访问：{error}"))?;
@@ -1260,6 +1445,28 @@ fn note_modified(root: String, path: String) -> Result<u64, String> {
   let absolute = safe_join(&root, &path)?;
   let metadata = fs::metadata(&absolute).map_err(|error| format!("读取文件信息失败：{error}"))?;
   Ok(millis(metadata.modified()))
+}
+
+/// 笔记文件内容的 SHA-256（十六进制）。保存前用它判断内容是否真的被外部改过。
+#[tauri::command]
+fn note_hash(root: String, path: String) -> Result<String, String> {
+  use sha2::{Digest, Sha256};
+  let absolute = safe_join(&root, &path)?;
+  let bytes = fs::read(&absolute).map_err(|error| format!("读取文件失败：{error}"))?;
+  // 统一行尾再哈希：只有换行符不同（CRLF ↔ LF）不算内容冲突
+  let mut normalized = Vec::with_capacity(bytes.len());
+  let mut index = 0;
+  while index < bytes.len() {
+    if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+      index += 1;
+      continue;
+    }
+    normalized.push(bytes[index]);
+    index += 1;
+  }
+  let mut hasher = Sha256::new();
+  hasher.update(&normalized);
+  Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// 用系统默认浏览器打开外部链接。只接受 http/https，避免把任意字符串交给系统。
@@ -1355,11 +1562,14 @@ pub fn run() {
       create_folder,
       rename_entry,
       move_entry,
+      move_folder,
+      remove_folder_ids,
       delete_entry,
       exit_app,
       reveal_path,
       open_external_url,
-      note_modified
+      note_modified,
+      note_hash
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
@@ -1393,14 +1603,58 @@ mod tests {
   }
 
   #[test]
+  fn hashes_note_content() {
+    let root = temp_dir();
+    let note = root.join("哈希.md");
+    fs::write(&note, "内容一").unwrap();
+    let first = note_hash(root.to_string_lossy().to_string(), "哈希.md".into()).unwrap();
+    assert_eq!(first.len(), 64);
+    // 内容不变 → 哈希不变；只改 mtime 不影响
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&note, "内容一").unwrap();
+    let same = note_hash(root.to_string_lossy().to_string(), "哈希.md".into()).unwrap();
+    assert_eq!(first, same);
+    // 只有换行符不同（CRLF vs LF）不算内容变化
+    fs::write(&note, "内容一\r\n第二行\r\n").unwrap();
+    let crlf = note_hash(root.to_string_lossy().to_string(), "哈希.md".into()).unwrap();
+    fs::write(&note, "内容一\n第二行\n").unwrap();
+    let lf = note_hash(root.to_string_lossy().to_string(), "哈希.md".into()).unwrap();
+    assert_eq!(crlf, lf);
+    // 内容变了 → 哈希变化
+    fs::write(&note, "内容二").unwrap();
+    let changed = note_hash(root.to_string_lossy().to_string(), "哈希.md".into()).unwrap();
+    assert_ne!(first, changed);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
   fn scans_notes_and_writes_files() {
     let root = temp_dir();
     let note = root.join("第一篇.md");
-    fs::write(&note, "---\ntitle: 颜色与字号\n---\n\n正文").unwrap();
+    fs::write(
+      &note,
+      "---\ntitle: 颜色与字号\nid: note-1\n---\n\n正文",
+    )
+    .unwrap();
     fs::create_dir_all(root.join("随笔")).unwrap();
+    fs::write(root.join("随笔/.mdynote-id"), "folder-1").unwrap();
 
     let data = notebook_data(&root).unwrap();
     assert!(data.entries.iter().any(|entry| entry.kind == "folder"));
+    assert_eq!(
+      data.entries
+        .iter()
+        .find(|entry| entry.path == "随笔")
+        .and_then(|entry| entry.id.as_deref()),
+      Some("folder-1")
+    );
+    assert_eq!(
+      data.entries
+        .iter()
+        .find(|entry| entry.path == "第一篇.md")
+        .and_then(|entry| entry.id.as_deref()),
+      Some("note-1")
+    );
     let entry = data
       .entries
       .iter()
@@ -1447,6 +1701,53 @@ mod tests {
     assert_eq!(renamed_asset.kind, "file");
     assert!(root.join("资料改.json").exists());
     assert!(!root.join("资料改.json.json").exists());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn removes_folder_id_markers_recursively() {
+    let root = temp_dir();
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::create_dir_all(root.join("c")).unwrap();
+    fs::write(root.join("a/.mdynote-id"), "a").unwrap();
+    fs::write(root.join("a/b/.mdynote-id"), "b").unwrap();
+    fs::write(root.join("c/.mdynote-id"), "c").unwrap();
+    fs::write(root.join("a/b/note.md"), "# note").unwrap();
+
+    assert_eq!(remove_folder_ids_in(&root), 3);
+    assert!(!root.join("a/.mdynote-id").exists());
+    assert!(!root.join("a/b/.mdynote-id").exists());
+    assert!(!root.join("c/.mdynote-id").exists());
+    assert!(root.join("a/b/note.md").exists());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn moves_folders_and_rewrites_note_image_links() {
+    let root = temp_dir();
+    fs::create_dir_all(root.join("a/sub")).unwrap();
+    fs::create_dir_all(root.join("b")).unwrap();
+    fs::write(
+      root.join("a/sub/note.md"),
+      "![x](../../.img/2026/x.png)\n",
+    )
+    .unwrap();
+
+    let root_text = root.to_string_lossy().to_string();
+    let moved = move_folder(root_text.clone(), "a".into(), "b".into()).unwrap();
+    assert_eq!(moved.entry.path, "b/a");
+    assert_eq!(moved.notes.len(), 1);
+    assert_eq!(moved.notes[0].old_path, "a/sub/note.md");
+    assert_eq!(moved.notes[0].new_path, "b/a/sub/note.md");
+    assert_eq!(moved.notes[0].links.len(), 1);
+    assert_eq!(
+      fs::read_to_string(root.join("b/a/sub/note.md")).unwrap(),
+      "![x](../../../.img/2026/x.png)\n"
+    );
+
+    let error = move_folder(root_text.clone(), "b/a".into(), "b/a/sub".into()).unwrap_err();
+    assert_eq!(error, "不能把文件夹移动到它自己或子文件夹里");
+
     fs::remove_dir_all(root).unwrap();
   }
 

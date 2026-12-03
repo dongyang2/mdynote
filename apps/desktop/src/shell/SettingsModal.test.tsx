@@ -168,3 +168,15 @@ describe('设置 · 窗口拖动', () => {
     expect(document.body.classList.contains('settings-modal-dragging')).toBe(false)
   })
 })
+
+describe('设置 · 文件系统', () => {
+  it('文件显示和文件夹 ID 都在文件系统页，并说明关闭后果', async () => {
+    await renderModal('filesystem')
+    expect(tabLabels()).toContain('文件系统')
+    expect(document.body.textContent).toContain('显示非 Markdown 文件')
+    expect(document.body.textContent).toContain('显示 .txt 文件')
+    expect(document.body.textContent).toContain('使用文件夹稳定 ID')
+    expect(document.body.textContent).toContain('.mdynote-id')
+    expect(document.body.textContent).toContain('文件夹的创建时间会改变')
+  })
+})

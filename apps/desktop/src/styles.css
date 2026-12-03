@@ -2486,3 +2486,52 @@ body.resizing * {
 .tree-icon.folder.empty {
   color: #c8bda9;
 }
+
+/* ---------- save conflict dialog ---------- */
+
+.conflict-diff {
+  margin-top: 10px;
+  border: 1px solid #e7e2d9;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.conflict-diff-title {
+  padding: 6px 10px;
+  background: #f7f5f0;
+  border-bottom: 1px solid #e7e2d9;
+  font-size: 12px;
+  color: #5b564d;
+}
+
+.conflict-diff-row {
+  display: flex;
+  gap: 10px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+.conflict-diff-row + .conflict-diff-row {
+  border-top: 1px dashed #e7e2d9;
+}
+
+.conflict-diff-label {
+  flex: 0 0 64px;
+  color: #5b564d;
+  padding-top: 2px;
+}
+
+.conflict-diff-row pre {
+  flex: 1;
+  margin: 0;
+  padding: 6px 8px;
+  max-height: 120px;
+  overflow: auto;
+  background: #f3f0e9;
+  border-radius: 4px;
+  font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

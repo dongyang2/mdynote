@@ -7,6 +7,8 @@ export type TreeSortOrder = 'asc' | 'desc'
 export interface WorkspaceItem {
   path: string
   kind: ItemKind
+  /** 稳定 ID；Markdown 在 frontmatter，文件夹在 .mdynote-id。 */
+  id?: string
   title: string
   created: string
   modified: string
@@ -17,6 +19,7 @@ export interface TreeNodeData {
   key: string
   title: string
   kind: ItemKind
+  id?: string
   created: string
   modified: string
   children?: TreeNodeData[]
@@ -91,6 +94,7 @@ export function buildTree(
       key: item.path,
       title: item.title,
       kind: item.kind,
+      ...(item.id ? { id: item.id } : {}),
       created: item.created,
       modified: item.modified,
       ...(item.kind === 'folder' ? { children: [] } : {}),

@@ -6,7 +6,10 @@ import {
   hasPathConflict,
   nextNotePath,
   parentFolderOf,
+  resolveMoveDrop,
+  renameDraftFromPath,
   resolveNoteDrop,
+  withAncestorFolders,
 } from './treeMove'
 import type { WorkspaceItem } from './mockWorkspace'
 
@@ -99,5 +102,39 @@ describe('treeMove', () => {
     expect(hasPathConflict(items, '随笔/第一篇.md', '归档/第一篇.md')).toBe(false)
     expect(hasPathConflict(items, '随笔/第一篇.md', '随笔/第一篇.md')).toBe(false)
     expect(hasPathConflict(items, '随手记.md', '归档/旧项目.md')).toBe(true)
+  })
+})
+
+describe('resolveMoveDrop', () => {
+  it('allows a folder to move into another folder', () => {
+    expect(
+      resolveMoveDrop('随笔', 'folder', { kind: 'folder', path: '归档' }),
+    ).toEqual({ folder: '归档', allowed: true })
+  })
+
+  it('rejects moving a folder into itself or its descendant', () => {
+    expect(
+      resolveMoveDrop('随笔', 'folder', { kind: 'folder', path: '随笔' }).allowed,
+    ).toBe(false)
+    expect(
+      resolveMoveDrop('随笔', 'folder', { kind: 'note', path: '随笔/第一篇.md' })
+        .allowed,
+    ).toBe(false)
+  })
+})
+
+describe('withAncestorFolders', () => {
+  it('adds missing ancestor folders', () => {
+    expect(withAncestorFolders(['a/b/c', 'x'])).toEqual(['a', 'a/b', 'a/b/c', 'x'])
+  })
+})
+
+describe('renameDraftFromPath', () => {
+  it('hides markdown extensions but keeps other suffixes visible', () => {
+    expect(renameDraftFromPath('a/note.md')).toBe('note')
+    expect(renameDraftFromPath('a/note.markdown')).toBe('note')
+    expect(renameDraftFromPath('a/plain.txt')).toBe('plain.txt')
+    expect(renameDraftFromPath('a/archive.tar.gz')).toBe('archive.tar.gz')
+    expect(renameDraftFromPath('a/资料.pdf')).toBe('资料.pdf')
   })
 })

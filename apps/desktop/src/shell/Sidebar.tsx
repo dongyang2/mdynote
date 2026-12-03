@@ -21,7 +21,8 @@ import { placeContextMenu } from '../core/contextMenu'
 import {
   ancestorFolders,
   autoExpandedToCollapse,
-  resolveNoteDrop,
+  renameDraftFromPath,
+  resolveMoveDrop,
   type DropHover,
 } from '../core/treeMove'
 
@@ -207,7 +208,8 @@ export function Sidebar({
     if (event.button !== 0 || event.pointerType === 'touch') return
     const title = (event.target as HTMLElement).closest<HTMLElement>('.tree-title')
     const path = title?.dataset.treePath
-    if (!title || !path || title.dataset.treeKind !== 'note') return
+    const sourceKind = title?.dataset.treeKind
+    if (!title || !path || (sourceKind !== 'note' && sourceKind !== 'folder')) return
     // 上一条拖拽可能是在窗口外松开而没收到 pointerup，先清掉再开始。
     dragCleanupRef.current?.()
 
@@ -308,7 +310,9 @@ export function Sidebar({
         return
       }
       const info = hoveredDrop(element)
-      const resolved = info ? resolveNoteDrop(path, info.hover) : null
+      const resolved = info
+        ? resolveMoveDrop(path, sourceKind as 'note' | 'folder', info.hover)
+        : null
       if (!info || !resolved?.allowed) {
         cancelAutoExpand()
         dropFolder = null
@@ -429,7 +433,7 @@ export function Sidebar({
 
     renameInputRef.current?.remove()
     const rect = node.getBoundingClientRect()
-    const original = path.split('/').pop() ?? node.textContent ?? ''
+    const original = renameDraftFromPath(path) || node.textContent || ''
     const input = document.createElement('input')
     input.className = 'tree-rename-input'
     input.value = original
@@ -682,7 +686,9 @@ export function Sidebar({
     if (item?.kind === 'folder') {
       onExpandedKeysChange(
         expandedKeys.includes(path)
-          ? expandedKeys.filter((key) => key !== path)
+          ? expandedKeys.filter(
+              (key) => key !== path && !key.startsWith(`${path}/`),
+            )
           : [...expandedKeys, path],
       )
       return
