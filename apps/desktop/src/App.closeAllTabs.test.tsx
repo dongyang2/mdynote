@@ -33,10 +33,10 @@ afterEach(async () => {
 })
 
 describe('窗口透明度', () => {
-  it('启动时把设置的透明度应用到 body', async () => {
+  it('启动时把设置的透明度应用到主界面', async () => {
     localStorage.setItem('mdynote.settings.v1', JSON.stringify({ windowOpacity: 0.8 }))
     await mountApp()
-    expect(document.body.style.opacity).toBe('0.8')
+    expect(document.querySelector<HTMLElement>('.app')!.style.opacity).toBe('0.8')
   })
 })
 

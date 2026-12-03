@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button, ColorPicker, Divider, InputNumber, Modal, Segmented, Slider, Switch, Tabs } from 'antd'
+import { DownOutlined, UpOutlined } from '@ant-design/icons'
 import type { AppSettings } from '../core/settings'
 import {
   DEFAULT_SETTINGS,
@@ -13,6 +14,7 @@ import {
   SHORTCUT_DEFINITIONS,
   shortcutFromEvent,
 } from '../core/shortcuts'
+import { APP_VERSION, FRAMEWORK_VERSIONS, webviewVersion } from '../core/appInfo'
 
 interface SettingsModalProps {
   open: boolean
@@ -567,6 +569,40 @@ function FileSystemPane({
   )
 }
 
+function AboutPane() {
+  const [frameworksOpen, setFrameworksOpen] = useState(false)
+  const webview = webviewVersion()
+  const frameworks = webview
+    ? [...FRAMEWORK_VERSIONS, { name: 'WebView2', version: webview }]
+    : [...FRAMEWORK_VERSIONS]
+
+  return (
+    <div className="setting-block about-pane">
+      <div className="about-product">mdynote</div>
+      <div className="about-version">版本 {APP_VERSION}</div>
+      <button
+        type="button"
+        className="about-frameworks-toggle"
+        aria-expanded={frameworksOpen}
+        onClick={() => setFrameworksOpen((value) => !value)}
+      >
+        框架版本
+        {frameworksOpen ? <UpOutlined /> : <DownOutlined />}
+      </button>
+      {frameworksOpen && (
+        <div className="about-frameworks" role="list">
+          {frameworks.map((framework) => (
+            <div className="about-framework-row" role="listitem" key={framework.name}>
+              <span className="about-framework-name">{framework.name}</span>
+              <span className="about-framework-version">{framework.version}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function ShortcutRecorder({
   value,
   onChange,
@@ -806,6 +842,11 @@ export function SettingsModal({
             key: 'layout',
             label: '排版',
             children: <LayoutPane settings={settings} onChange={onChange} />,
+          },
+          {
+            key: 'about',
+            label: '关于',
+            children: <AboutPane />,
           },
         ]}
       />

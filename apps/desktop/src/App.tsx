@@ -1,7 +1,6 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -22,6 +21,7 @@ import {
   SettingOutlined,
 } from '@ant-design/icons'
 import appIcon from './assets/app-icon.png'
+import { invoke } from '@tauri-apps/api/core'
 import { createExtensions } from './editor/extensions'
 import { Toolbar } from './editor/Toolbar'
 import { previewConflict, type ConflictPreview } from './core/diff'
@@ -320,6 +320,32 @@ export default function App() {
       savedRoot: readSavedNotebookRoot(),
     }),
   )
+  // reveal.ts 正常会先收掉启动窗；这里保留兜底，防止入口模块没执行。
+  useEffect(() => {
+    if (!isTauriRuntime()) return
+    let cancelled = false
+    let attempts = 0
+    let timer = 0
+
+    const retry = () => {
+      attempts += 1
+      if (!cancelled && attempts < 200) {
+        timer = window.setTimeout(tryShow, 50)
+      }
+    }
+
+    const tryShow = () => {
+      if (cancelled) return
+      void invoke('reveal_main').catch(retry)
+    }
+
+    tryShow()
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [])
+
   const [preview, setPreview] = useState('')
   const [cursorState, setCursorState] = useState<EditorStateSnapshot | null>(null)
   // 大纲标题和它所属的笔记路径绑定，切换标签时先传空标题，避免用上一篇的标题
@@ -1180,9 +1206,12 @@ export default function App() {
     }
     const token = ++notebookLoadTokenRef.current
     uiStateReadyRef.current = false
-    const loadedMeta = await loadNotebookMeta(data.root)
-    const loadedUi = await loadNotebookUiState(data.root)
-    const loadedSettings = await loadNotebookSettings(data.root)
+    // 三个文件互不依赖，并行读，少等两轮磁盘/IPC。
+    const [loadedMeta, loadedUi, loadedSettings] = await Promise.all([
+      loadNotebookMeta(data.root),
+      loadNotebookUiState(data.root),
+      loadNotebookSettings(data.root),
+    ])
     const nextSettings = loadedSettings ?? settingsRef.current
     setSettings(nextSettings)
     settingsRef.current = nextSettings
@@ -2980,12 +3009,6 @@ export default function App() {
     [],
   )
 
-  // 透明度直接作用在 body 上：antd 的 Modal/message 也挂在 body 下，会一起变透明。
-  // 用 layout effect，切标签/加载 settings 后不会先闪一帧全不透明。
-  useLayoutEffect(() => {
-    document.body.style.opacity = String(settings.windowOpacity)
-  }, [settings.windowOpacity])
-
   const changeSettings = (patch: Partial<AppSettings>) => {
     if (
       patch.folderIdsEnabled !== undefined &&
@@ -3181,7 +3204,7 @@ export default function App() {
         },
       }}
     >
-      <div className="app">
+      <div className="app" style={{ opacity: settings.windowOpacity }}>
         <header
           className={`app-header ${settings.showAppHeader ? '' : 'app-header-minimal'}`}
           data-tauri-drag-region="deep"
@@ -3654,7 +3677,8 @@ export default function App() {
             settingsParam === 'filesystem' ||
             settingsParam === 'ui' ||
             settingsParam === 'shortcuts' ||
-            settingsParam === 'layout'
+            settingsParam === 'layout' ||
+            settingsParam === 'about'
               ? settingsParam
               : 'ui'
           }

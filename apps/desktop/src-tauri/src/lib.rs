@@ -1428,6 +1428,19 @@ fn move_entry(root: String, path: String, target_folder: String) -> Result<Moved
   })
 }
 
+/// 启动页完成使命：显示主窗口，并关掉不透明的小启动窗。
+#[tauri::command]
+fn reveal_main(app: tauri::AppHandle) -> Result<(), String> {
+  if let Some(main) = app.get_webview_window("main") {
+    main.show().map_err(|error| error.to_string())?;
+    let _ = main.set_focus();
+  }
+  if let Some(splash) = app.get_webview_window("splash") {
+    let _ = splash.close();
+  }
+  Ok(())
+}
+
 #[tauri::command]
 fn exit_app(app: tauri::AppHandle) {
   app.exit(0);
@@ -1565,6 +1578,7 @@ pub fn run() {
       move_folder,
       remove_folder_ids,
       delete_entry,
+      reveal_main,
       exit_app,
       reveal_path,
       open_external_url,

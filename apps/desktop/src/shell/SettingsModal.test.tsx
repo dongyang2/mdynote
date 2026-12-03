@@ -104,6 +104,36 @@ describe('设置 · 界面透明度', () => {
   })
 })
 
+describe('设置 · 关于', () => {
+  it('显示版本号，点击「框架版本」才展开具体版本', async () => {
+    await renderModal('about')
+
+    expect(tabLabels()).toContain('关于')
+    expect(document.body.textContent).toContain('mdynote')
+    expect(document.body.textContent).toContain('版本 0.2.2')
+    expect(document.body.textContent).toContain('框架版本')
+    expect(document.querySelector('.about-frameworks')).toBeNull()
+
+    const toggle = document.querySelector<HTMLButtonElement>(
+      '.about-frameworks-toggle',
+    )
+    expect(toggle).not.toBeNull()
+    expect(toggle!.getAttribute('aria-expanded')).toBe('false')
+
+    await act(async () => {
+      toggle!.click()
+    })
+
+    expect(document.querySelector('.about-frameworks')).not.toBeNull()
+    expect(toggle!.getAttribute('aria-expanded')).toBe('true')
+    expect(document.body.textContent).toContain('Tauri')
+    expect(document.body.textContent).toContain('2.12.7')
+    expect(document.body.textContent).toContain('React')
+    expect(document.body.textContent).toContain('19.3.1')
+    expect(document.body.textContent).toContain('TipTap')
+  })
+})
+
 describe('设置 · 窗口拖动', () => {
   it('拖动标题栏可移动设置窗口', async () => {
     await renderModal('ui')
@@ -177,6 +207,6 @@ describe('设置 · 文件系统', () => {
     expect(document.body.textContent).toContain('显示 .txt 文件')
     expect(document.body.textContent).toContain('使用文件夹稳定 ID')
     expect(document.body.textContent).toContain('.mdynote-id')
-    expect(document.body.textContent).toContain('文件夹的创建时间会改变')
+    expect(document.body.textContent).toContain('创建时间将被刷新')
   })
 })

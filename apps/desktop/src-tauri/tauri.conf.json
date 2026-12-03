@@ -22,7 +22,9 @@
         "center": true,
         "additionalBrowserArgs": "--disable-gpu-compositing",
         "transparent": true,
-        "decorations": false
+        "decorations": false,
+        "visible": false,
+        "label": "main"
       }
     ],
     "security": {
