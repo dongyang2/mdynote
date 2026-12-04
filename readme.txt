@@ -14,6 +14,11 @@
   npm run tauri:dev     # 起 Vite + Tauri 桌面窗口
   npm run tauri:build   # 打 NSIS 安装包（2.8MB）
 
+一键打包（推荐）：
+  scripts\pack.bat              # 同步 Cargo 版本 -> 跑测试 -> 打包 -> 打印相对路径和 SHA256
+  scripts\pack.bat --skip-tests # 跳过测试只打包
+  scripts\pack.bat --keep-old   # 保留旧版本安装包
+
 打包说明：
   产物：apps\desktop\src-tauri\target\release\bundle\nsis\mdynote_<版本>_x64-setup.exe
   默认只出 NSIS（免管理员，按用户安装）；需要 MSI 时：npx tauri build --bundles msi

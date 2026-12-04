@@ -841,6 +841,12 @@ export default function App() {
         : ''
       const oldDirty = oldIsPlain ? plainDirtyRef.current : dirtyRef.current
       if (oldPath) {
+        // 切走前把最新正文/文档记回内存：否则切回来会命中过期的 JSON 缓存，
+        // 显示成编辑前的内容，再保存就把旧内容写回磁盘（丢编辑）。
+        notesRef.current[oldPath] = oldBody
+        if (!oldIsPlain) {
+          docJsonRef.current[oldPath] = { body: oldBody, json: editor.getJSON() }
+        }
         updateSearchText(oldPath, oldBody)
         // 没有改动过就不写盘：切走/后台的标签不制造无谓写入，避免覆盖 Syncthing 同步过来的内容
         if (oldDirty) {
@@ -2212,6 +2218,7 @@ export default function App() {
       updateSearchText(path, body)
       try {
         await writeExternalBody(path, body)
+        notesRef.current[path] = body
         dirtyRef.current = false
         if (!silent) message.success('已保存到文件')
       } catch (error) {
@@ -2277,6 +2284,10 @@ export default function App() {
       try {
         await writeNote(notebookRoot, path, raw)
         await recordFileStamp(notebookRoot, path)
+        notesRef.current[path] = body
+        if (!plain) {
+          docJsonRef.current[path] = { body, json: editor.getJSON() }
+        }
         if (plain) plainDirtyRef.current = false
         else dirtyRef.current = false
         const modified = instantString(Date.now())

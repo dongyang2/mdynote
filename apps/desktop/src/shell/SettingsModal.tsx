@@ -405,7 +405,7 @@ function InterfacePane({
         />
       </div>
       <div className="setting-desc">
-        Windows 原生标题栏已移除，顶部由应用自绘：拖动空白区域移动窗口，双击空白区域切换最大化。
+        
       </div>
 
       <Divider style={{ margin: '18px 0 14px' }} />
@@ -535,7 +535,7 @@ function FileSystemPane({
     <div className="setting-block">
       <div className="setting-title">文件显示</div>
       <div className="setting-desc">
-        控制左栏显示哪些文件；Markdown 笔记始终显示，隐藏的文件仍可通过标签页和全局搜索使用。
+        控制文件目录栏显示哪些文件。
       </div>
       <div className="setting-row">
         <span className="setting-label">显示非 Markdown 文件</span>
