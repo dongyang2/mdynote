@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
 import { createExtensions } from './extensions'
-import { clearEditorContent, loadMarkdownContent } from './content'
+import { clearEditorContent, loadEditorJson, loadMarkdownContent } from './content'
 
 const editors: Editor[] = []
 
@@ -86,5 +86,22 @@ describe('自动链接尾巴', () => {
 
     expect(linkCount(editor)).toBeGreaterThan(0)
     expect(editor.getMarkdown()).toContain('[Eva](https://github.com/uw-mad-dash/Eva)')
+  })
+})
+
+describe('JSON 缓存恢复', () => {
+  it('从 getJSON 恢复的内容和 Markdown 加载一致', () => {
+    const editor = createEmptyEditor()
+    loadMarkdownContent(editor, '# 标题\n\n正文 **加粗** 与 `代码`。\n')
+    const expectedText = editor.state.doc.textContent
+    const expectedSize = editor.state.doc.content.size
+    const json = editor.getJSON()
+
+    clearEditorContent(editor)
+    expect(editor.state.doc.textContent).toBe('')
+
+    loadEditorJson(editor, json)
+    expect(editor.state.doc.textContent).toBe(expectedText)
+    expect(editor.state.doc.content.size).toBe(expectedSize)
   })
 })

@@ -186,4 +186,22 @@ describe.skipIf(!ENABLED)('perf（MNOTE_PERF=1 时运行）', () => {
 
     editor.destroy()
   })
+  it('切换标签：Markdown 重新解析 vs JSON 缓存恢复', () => {
+    const markdown = readFileSync(NOTE, 'utf8')
+    const editor = makeEditor(markdown)
+    const md = editor.getMarkdown()
+    const json = editor.getJSON()
+    log(`笔记大小：${markdown.length} 字符，文档 ${editor.state.doc.content.size} 个位置`)
+    bench('setContent(markdown) 切换加载', 2, () => {
+      editor.commands.setContent(md, { contentType: 'markdown' } as never)
+    })
+    bench('setContent(json) 切换加载（缓存）', 6, () => {
+      editor.commands.setContent(json)
+    })
+    bench('editor.getJSON() 切走时存缓存', 10, () => {
+      editor.getJSON()
+    })
+    editor.destroy()
+  }, 30000)
+
 })

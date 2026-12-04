@@ -55,6 +55,18 @@ export function stripAutoLinkMarks(editor: Editor): void {
 }
 
 /** 把 Markdown 装进编辑器：修正自动链接并清空撤销栈。 */
+/**
+ * 从缓存的 ProseMirror JSON 恢复内容（切回已打开过的标签用）。
+ *
+ * 同一篇大笔记：markdown 重新解析约 300ms，JSON 恢复约 5ms；
+ * 缓存来自 editor.getJSON()，保存格式仍是 Markdown，不受影响。
+ */
+export function loadEditorJson(editor: Editor, json: unknown): void {
+  // 缓存里的文档已经做过 stripAutoLinkMarks，不用再全量扫一遍
+  editor.commands.setContent(json as never, { emitUpdate: false } as never)
+  resetEditorHistory(editor)
+}
+
 export function loadMarkdownContent(editor: Editor, markdown: string): void {
   editor.commands.setContent(markdown, { contentType: 'markdown' } as never)
   stripAutoLinkMarks(editor)

@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { message } from 'antd'
 import { Sidebar } from './Sidebar'
-import { buildTree, MOCK_ITEMS } from '../core/mockWorkspace'
+import { buildTree, MOCK_ITEMS, type WorkspaceItem } from '../core/mockWorkspace'
 
 const UNSUPPORTED_ITEMS = [
   ...MOCK_ITEMS,
@@ -26,10 +26,12 @@ async function renderSidebar(
     onOpen?: (path: string) => void
     canUndoMove?: boolean
     onUndoMove?: () => void
+    items?: WorkspaceItem[]
   } = {},
 ) {
   const onOpen = options.onOpen ?? vi.fn()
   const onUndoMove = options.onUndoMove ?? vi.fn()
+  const treeItems = options.items ?? UNSUPPORTED_ITEMS
   ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
     true
   const onMoveNote = vi.fn()
@@ -43,8 +45,8 @@ async function renderSidebar(
   await act(async () => {
     root!.render(
       <Sidebar
-        treeData={buildTree(UNSUPPORTED_ITEMS)}
-        items={UNSUPPORTED_ITEMS}
+        treeData={buildTree(treeItems)}
+        items={treeItems}
         activePath={options.activePath ?? '随笔/第一篇.md'}
         sortKey="created"
         sortOrder="desc"
@@ -378,5 +380,24 @@ describe('Sidebar undo move', () => {
       await new Promise((resolve) => setTimeout(resolve, 0))
     })
     expect(onUndoMove).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('Sidebar folder expansion memory', () => {
+  it('collapsing a parent keeps hidden child expansion state', async () => {
+    const items: WorkspaceItem[] = [
+      { path: 'A', kind: 'folder', title: 'A', created: '', modified: '' },
+      { path: 'A/B', kind: 'folder', title: 'B', created: '', modified: '' },
+      { path: 'A/B/note.md', kind: 'note', title: 'note', created: '', modified: '' },
+    ]
+    const { onExpandedKeysChange } = await renderSidebar({
+      items,
+      expandedKeys: ['A', 'A/B'],
+    })
+    await act(async () => {
+      findTitle('A').dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(onExpandedKeysChange).toHaveBeenCalledWith(['A/B'])
   })
 })

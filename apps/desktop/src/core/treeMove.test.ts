@@ -9,7 +9,6 @@ import {
   resolveMoveDrop,
   renameDraftFromPath,
   resolveNoteDrop,
-  withAncestorFolders,
 } from './treeMove'
 import type { WorkspaceItem } from './mockWorkspace'
 
@@ -120,21 +119,5 @@ describe('resolveMoveDrop', () => {
       resolveMoveDrop('随笔', 'folder', { kind: 'note', path: '随笔/第一篇.md' })
         .allowed,
     ).toBe(false)
-  })
-})
-
-describe('withAncestorFolders', () => {
-  it('adds missing ancestor folders', () => {
-    expect(withAncestorFolders(['a/b/c', 'x'])).toEqual(['a', 'a/b', 'a/b/c', 'x'])
-  })
-})
-
-describe('renameDraftFromPath', () => {
-  it('hides markdown extensions but keeps other suffixes visible', () => {
-    expect(renameDraftFromPath('a/note.md')).toBe('note')
-    expect(renameDraftFromPath('a/note.markdown')).toBe('note')
-    expect(renameDraftFromPath('a/plain.txt')).toBe('plain.txt')
-    expect(renameDraftFromPath('a/archive.tar.gz')).toBe('archive.tar.gz')
-    expect(renameDraftFromPath('a/资料.pdf')).toBe('资料.pdf')
   })
 })

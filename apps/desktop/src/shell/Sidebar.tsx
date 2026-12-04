@@ -686,9 +686,7 @@ export function Sidebar({
     if (item?.kind === 'folder') {
       onExpandedKeysChange(
         expandedKeys.includes(path)
-          ? expandedKeys.filter(
-              (key) => key !== path && !key.startsWith(`${path}/`),
-            )
+          ? expandedKeys.filter((key) => key !== path)
           : [...expandedKeys, path],
       )
       return
@@ -823,6 +821,8 @@ export function Sidebar({
         treeData={treeData as never}
         titleRender={titleRender}
         switcherIcon={() => null}
+        autoExpandParent={false}
+        defaultExpandParent={false}
         onSelect={handleSelect}
       />
 

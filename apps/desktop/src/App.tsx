@@ -25,7 +25,9 @@ import { invoke } from '@tauri-apps/api/core'
 import { createExtensions } from './editor/extensions'
 import { Toolbar } from './editor/Toolbar'
 import { previewConflict, type ConflictPreview } from './core/diff'
-import { clearEditorContent, loadMarkdownContent } from './editor/content'
+import { installPerfMonitor } from './dev/perfMonitor'
+import { blankAreaPosition } from './editor/blankArea'
+import { clearEditorContent, loadEditorJson, loadMarkdownContent } from './editor/content'
 import { TableOverlay } from './editor/TableOverlay'
 import {
   readEditorState,
@@ -64,7 +66,6 @@ import {
   hasPathConflict,
   nextNotePath,
   parentFolderOf as parentFolder,
-  withAncestorFolders,
 } from './core/treeMove'
 import {
   createNoteFile,
@@ -296,6 +297,11 @@ function BootSplash() {
   )
 }
 
+/** 标签拖拽：移动超过这个距离，且按住超过 TAB_DRAG_HOLD_MS 毫秒，才算开始拖拽。 */
+const TAB_DRAG_DISTANCE = 8
+/** 按住超过这个时间才允许进入拖拽，避免"想单击却因为手抖/微动被判成拖拽"。 */
+const TAB_DRAG_HOLD_MS = 150
+
 export default function App() {
   const [items, setItems] = useState<WorkspaceItem[]>(INITIAL_ITEMS)
   const [openPaths, setOpenPaths] = useState<string[]>([INITIAL_PATH])
@@ -304,6 +310,7 @@ export default function App() {
     path: string
     startX: number
     startY: number
+    startedAt: number
     active: boolean
   } | null>(null)
   const suppressTabClickRef = useRef(false)
@@ -433,6 +440,10 @@ export default function App() {
   const movingPathRef = useRef('')
   moveHistoryRef.current = moveHistory
   const cursorByPathRef = useRef<Record<string, number>>({})
+  /** 切换/恢复内容期间为 true：这时的选区变化是加载过程产生的，不能当成用户光标保存。 */
+  const silentCursorRef = useRef(false)
+  /** 每次打开笔记自增；异步读完文件后如果已经不是最新请求，就丢弃这次切换。 */
+  const openRequestRef = useRef(0)
   const scrollByPathRef = useRef<Record<string, number>>({})
   const [scrollTick, setScrollTick] = useState(0)
   const searchTextRef = useRef<Record<string, string>>({})
@@ -488,6 +499,8 @@ export default function App() {
   const plainDirtyRef = useRef(false)
   /** meta.yaml 有只更新了内存、还没落盘的改动。 */
   const metaDirtyRef = useRef(false)
+  /** 打开过的笔记的 ProseMirror JSON 缓存：切回时避免重新解析 Markdown。 */
+  const docJsonRef = useRef<Record<string, { body: string; json: unknown }>>({})
   /** 每篇笔记最后一次已知的磁盘 mtime（快速判断用）。 */
   const fileMtimeRef = useRef<Record<string, number>>({})
   /** 每篇笔记最后一次已知的磁盘内容哈希（真正判定内容是否被改过）。 */
@@ -577,6 +590,24 @@ export default function App() {
   } as never)
 
   editorRef.current = editor
+  // 仅开发模式：暴露编辑器实例，方便远程调试/端到端检查（生产构建会被移除）
+  if (import.meta.env.DEV) {
+    const debugWindow = window as unknown as {
+      __editor?: typeof editor
+      __cursorDebug?: {
+        cursor: typeof cursorByPathRef
+        scroll: typeof scrollByPathRef
+        active: typeof activeRef
+      }
+    }
+    debugWindow.__editor = editor
+    if (editor) installPerfMonitor(editor)
+    debugWindow.__cursorDebug = {
+      cursor: cursorByPathRef,
+      scroll: scrollByPathRef,
+      active: activeRef,
+    }
+  }
 
   imageContextMenuRef.current = ({ src, pos, event }) => {
     // 独立文件没有笔记区根目录，复制/重命名图片的索引操作不适用。
@@ -731,7 +762,45 @@ export default function App() {
     return writeMarkdownFile(path, content)
   }
 
+  /**
+   * 更新搜索用纯文本。大笔记的 Markdown → 纯文本要几百毫秒，
+   * 切标签/保存时不能同步做，改为先删缓存、空闲时再补。
+   */
+  const updateSearchText = (path: string, body: string) => {
+    if (body.length >= 20000) {
+      // 大笔记的 Markdown → 纯文本要几百毫秒；先删缓存，等全局搜索真正用到时再算
+      delete searchTextRef.current[path]
+      return
+    }
+    searchTextRef.current[path] = searchTextFor(path, body)
+  }
+
+  /** 立刻把当前编辑器的光标/滚动记到内存（不写盘；由统一的 ui-state 防抖落盘）。 */
+  const recordCurrentCursor = () => {
+    const path = activeRef.current
+    if (!path) return
+    if (isPlainTextPath(path)) {
+      cursorByPathRef.current[path] =
+        plainTextareaRef.current?.selectionStart ?? cursorByPathRef.current[path] ?? 0
+      scrollByPathRef.current[path] = plainTextareaRef.current?.scrollTop ?? 0
+      return
+    }
+    const instance = editorRef.current
+    if (!instance) return
+    cursorByPathRef.current[path] = instance.state.selection.from
+    if (scrollRef.current) scrollByPathRef.current[path] = scrollRef.current.scrollTop
+  }
+
   /** 记录一篇笔记的磁盘基准：mtime（快速路径）+ 内容哈希（权威判定）。 */
+  const withSilentCursor = (action: () => void) => {
+    silentCursorRef.current = true
+    try {
+      action()
+    } finally {
+      silentCursorRef.current = false
+    }
+  }
+
   const recordFileStamp = useCallback(async (root: string, path: string) => {
     const [mtime, hash] = await Promise.all([
       readNoteModified(root, path).catch(() => 0),
@@ -744,6 +813,9 @@ export default function App() {
   const switchTo = useCallback(
     (path: string) => {
       if (!editor || path === activeRef.current) return
+      const switchStart = import.meta.env.DEV ? performance.now() : 0
+      // 直接切换（关标签、打开外部文件等）也取消之前挂起的异步打开
+      openRequestRef.current += 1
       // 预热过的笔记可能没有 mtime 基准，切进来时补一次（异步，失败忽略）
       if (notebookRootRef.current && fileHashRef.current[path] === undefined) {
         void recordFileStamp(notebookRootRef.current, path).catch(() => undefined)
@@ -769,8 +841,7 @@ export default function App() {
         : ''
       const oldDirty = oldIsPlain ? plainDirtyRef.current : dirtyRef.current
       if (oldPath) {
-        notesRef.current[oldPath] = oldBody
-        searchTextRef.current[oldPath] = searchTextFor(oldPath, oldBody)
+        updateSearchText(oldPath, oldBody)
         // 没有改动过就不写盘：切走/后台的标签不制造无谓写入，避免覆盖 Syncthing 同步过来的内容
         if (oldDirty) {
           if (isExternalMarkdownPath(oldPath)) {
@@ -809,10 +880,11 @@ export default function App() {
         plainTextRef.current = body
         setPlainText(body)
         setPlainSelection(savedCursor ?? 0)
-        clearEditorContent(editor)
+        withSilentCursor(() => clearEditorContent(editor))
         const savedScroll = scrollByPathRef.current[path]
         window.requestAnimationFrame(() => {
           window.requestAnimationFrame(() => {
+            if (activeRef.current !== path) return
             const textarea = plainTextareaRef.current
             if (!textarea) return
             const position = Math.min(Math.max(0, savedCursor ?? 0), textarea.value.length)
@@ -824,18 +896,32 @@ export default function App() {
         plainTextRef.current = ''
         setPlainText('')
         setPlainSelection(0)
-        loadMarkdownContent(editor, notesRef.current[path] ?? '')
-        if (savedCursor) {
-          editor.commands.setTextSelection(
-            Math.min(Math.max(1, savedCursor), editor.state.doc.content.size),
-          )
+        const body = notesRef.current[path] ?? ''
+        const cached = docJsonRef.current[path]
+        if (cached && cached.body === body) {
+          withSilentCursor(() => loadEditorJson(editor, cached.json))
+        } else {
+          withSilentCursor(() => loadMarkdownContent(editor, body))
+          docJsonRef.current[path] = { body, json: editor.getJSON() }
         }
+        // setContent 会把上一篇的选区映射进新文档（位置越界就落到末尾），
+        // 所以这里必须显式给一个确定的位置：有记录用记录，没有就回到开头。
+        editor.commands.setTextSelection(
+          savedCursor
+            ? Math.min(Math.max(1, savedCursor), editor.state.doc.content.size)
+            : 1,
+        )
         const savedScroll = scrollByPathRef.current[path]
         window.requestAnimationFrame(() => {
           window.requestAnimationFrame(() => {
+            // 两帧内可能又切走了，别把上一篇的光标/滚动套到当前笔记上
+            if (activeRef.current !== path) return
             if (savedScroll !== undefined) {
               if (scrollRef.current) scrollRef.current.scrollTop = savedScroll
-            } else if (savedCursor) {
+            } else if (scrollRef.current) {
+              scrollRef.current.scrollTop = 0
+            }
+            if (savedScroll === undefined && savedCursor) {
               const position = Math.min(
                 Math.max(1, savedCursor),
                 editor.state.doc.content.size,
@@ -848,6 +934,20 @@ export default function App() {
       setOpenPaths((previous) =>
         previous.includes(path) ? previous : [...previous, path],
       )
+      if (import.meta.env.DEV) {
+        const perfWindow = window as unknown as { __perfSamples?: Array<{ kind: string; ms: number }> }
+        perfWindow.__perfSamples = perfWindow.__perfSamples ?? []
+        perfWindow.__perfSamples.push({
+          kind: 'switch-sync',
+          ms: +(performance.now() - switchStart).toFixed(1),
+        })
+        window.requestAnimationFrame(() => {
+          perfWindow.__perfSamples!.push({
+            kind: 'switch-frame',
+            ms: +(performance.now() - switchStart).toFixed(1),
+          })
+        })
+      }
     },
     [editor],
   )
@@ -899,10 +999,31 @@ export default function App() {
 
   const openNote = useCallback(
     async (path: string) => {
+      const perfWindow = window as unknown as {
+        __perfSamples?: Array<{ kind: string; ms: number }>
+        __lastNavClick?: { t: number; path: string }
+      }
+      const perf = () => {
+        if (!import.meta.env.DEV) return
+        perfWindow.__perfSamples = perfWindow.__perfSamples ?? []
+      }
+      perf()
+      const mark = (kind: string, ms: number) => {
+        if (!import.meta.env.DEV) return
+        perfWindow.__perfSamples!.push({ kind, ms: +ms.toFixed(1) })
+      }
+      const openStart = performance.now()
+      // 点下去先记当前光标，后面的读文件/哈希是异步的，不能等它们回来才记
+      recordCurrentCursor()
+      const requestToken = ++openRequestRef.current
       if (notesRef.current[path] === undefined && notebookRootRef.current) {
         try {
+          const readStart = performance.now()
           const raw = await readNote(notebookRootRef.current, path)
+          mark('open-read', performance.now() - readStart)
+          const stampStart = performance.now()
           await recordFileStamp(notebookRootRef.current, path)
+          mark('open-stamp', performance.now() - stampStart)
           if (isPlainTextPath(path)) {
             notesRef.current[path] = raw
             frontmatterRef.current[path] = {}
@@ -917,9 +1038,16 @@ export default function App() {
         }
       }
       if (notebookRootRef.current && fileHashRef.current[path] === undefined) {
+        const stampStart = performance.now()
         await recordFileStamp(notebookRootRef.current, path)
+        mark('open-stamp2', performance.now() - stampStart)
       }
+      // 读文件期间用户可能又点了别的标签，这时不要再切过去
+      if (requestToken !== openRequestRef.current) return
+      mark('open-before-switch', performance.now() - openStart)
       switchTo(path)
+      const nav = perfWindow.__lastNavClick
+      if (nav && nav.path === path) mark('open-total-from-click', performance.now() - nav.t)
     },
     [recordFileStamp, switchTo],
   )
@@ -1257,9 +1385,8 @@ export default function App() {
     setTreeExpandedKeys(
       collapseLegacyTree
         ? []
-        : withAncestorFolders(
-            loadedUi?.treeExpanded ??
-              (nextSettings.defaultTreeCollapsed ? [] : allFolderKeys),
+        : (loadedUi?.treeExpanded ??
+            (nextSettings.defaultTreeCollapsed ? [] : allFolderKeys)
           ).filter((path) => folderPathSet.has(path)),
     )
     const keptExternalOutline = Object.fromEntries(
@@ -1318,6 +1445,7 @@ export default function App() {
       Object.fromEntries(
         Object.entries(record).filter(([path]) => isExternalMarkdownPath(path)),
       ) as Record<string, Value>
+    docJsonRef.current = {}
     cursorByPathRef.current = {
       ...onlyExternal(cursorByPathRef.current),
       ...withoutExternal(loadedUi?.cursor ?? {}),
@@ -1380,9 +1508,11 @@ export default function App() {
         plainTextRef.current = body
         setPlainText(body)
         setPlainSelection(savedCursor ?? 0)
-        if (editor) clearEditorContent(editor)
+        if (editor) withSilentCursor(() => clearEditorContent(editor!))
         window.requestAnimationFrame(() => {
           window.requestAnimationFrame(() => {
+            // 恢复期间用户可能已经切走了，别把恢复的位置套到别的笔记上
+            if (activeRef.current !== restoredActive) return
             const textarea = plainTextareaRef.current
             if (!textarea) return
             const position = Math.min(Math.max(0, savedCursor ?? 0), textarea.value.length)
@@ -1394,16 +1524,16 @@ export default function App() {
         plainTextRef.current = ''
         setPlainText('')
         setPlainSelection(0)
-        if (editor) loadMarkdownContent(editor, notesRef.current[restoredActive] ?? '')
-        if (savedCursor && editor) {
-          const position = Math.min(
-            Math.max(1, savedCursor),
-            editor.state.doc.content.size,
-          )
+        if (editor) withSilentCursor(() => loadMarkdownContent(editor!, notesRef.current[restoredActive] ?? ''))
+        if (editor) {
+          const position = savedCursor
+            ? Math.min(Math.max(1, savedCursor), editor.state.doc.content.size)
+            : 1
           editor.commands.setTextSelection(position)
         }
         window.requestAnimationFrame(() => {
           window.requestAnimationFrame(() => {
+            if (activeRef.current !== restoredActive) return
             if (savedScroll !== undefined) {
               if (scrollRef.current) scrollRef.current.scrollTop = savedScroll
             } else if (savedCursor && editor) {
@@ -1423,7 +1553,7 @@ export default function App() {
       plainTextRef.current = ''
       setPlainText('')
       setPlainSelection(0)
-      if (editor) clearEditorContent(editor)
+      if (editor) withSilentCursor(() => clearEditorContent(editor!))
     }
     setPreview(isPlainTextPath(activeRef.current) ? '' : editor?.getMarkdown() ?? '')
     uiStateReadyRef.current = true
@@ -1444,13 +1574,12 @@ export default function App() {
               if (isPlainTextPath(entry.path)) {
                 notesRef.current[entry.path] = raw
                 frontmatterRef.current[entry.path] = {}
-                searchTextRef.current[entry.path] = searchTextFor(entry.path, raw)
               } else {
                 const parsed = splitFrontmatter(raw)
                 notesRef.current[entry.path] = parsed.body
                 frontmatterRef.current[entry.path] = parsed.data
-                searchTextRef.current[entry.path] = searchTextFor(entry.path, parsed.body)
               }
+              // 搜索文本按需生成（getSearchText），启动/切标签时不做大笔记的 Markdown 解析
             } catch {
               notesRef.current[entry.path] = ''
               frontmatterRef.current[entry.path] = {}
@@ -1558,16 +1687,25 @@ export default function App() {
   useEffect(() => {
     if (!notebookRoot || !uiStateReadyRef.current) return
     const snapshot = buildNotebookUiSnapshot
+    // 光标/滚动位置只在内存里更新；这里 1 秒防抖统一写一次 ui-state，
+    // 另外在窗口失焦、页面隐藏、关闭前各补一次，避免频繁写盘。
     const timer = window.setTimeout(() => {
       void saveNotebookUiState(notebookRoot, snapshot()).catch(() => undefined)
-    }, 300)
+    }, 1000)
     const preserve = () => {
       void saveNotebookUiState(notebookRoot, snapshot()).catch(() => undefined)
     }
+    const preserveWhenHidden = () => {
+      if (document.visibilityState === 'hidden') preserve()
+    }
+    window.addEventListener('blur', preserve)
+    document.addEventListener('visibilitychange', preserveWhenHidden)
     window.addEventListener('beforeunload', preserve)
     window.addEventListener('pagehide', preserve)
     return () => {
       window.clearTimeout(timer)
+      window.removeEventListener('blur', preserve)
+      document.removeEventListener('visibilitychange', preserveWhenHidden)
       window.removeEventListener('beforeunload', preserve)
       window.removeEventListener('pagehide', preserve)
     }
@@ -1633,15 +1771,19 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (!editor || !activePath || isPlainTextPath(activePath)) return
+    if (!editor) return
     const update = () => {
-      cursorByPathRef.current[activePath] = editor.state.selection.from
+      // 加载/切换内容时产生的选区变化不算用户光标；目标是 TXT 时由 textarea 自己记录
+      if (silentCursorRef.current) return
+      const path = activeRef.current
+      if (!path || isPlainTextPath(path)) return
+      cursorByPathRef.current[path] = editor.state.selection.from
     }
     editor.on('selectionUpdate', update)
     return () => {
       editor.off('selectionUpdate', update)
     }
-  }, [editor, activePath])
+  }, [editor])
 
   useEffect(() => {
     if (!activePath) return
@@ -1651,7 +1793,10 @@ export default function App() {
     if (!element) return
     let timer = 0
     const update = () => {
-      scrollByPathRef.current[activePath] = element.scrollTop
+      // 用实时路径：切换时共享的滚动容器会触发 scroll，闭包里的旧 activePath 会写错笔记
+      const path = activeRef.current
+      if (!path) return
+      scrollByPathRef.current[path] = element.scrollTop
       window.clearTimeout(timer)
       timer = window.setTimeout(() => setScrollTick((value) => value + 1), 250)
     }
@@ -1791,8 +1936,10 @@ export default function App() {
       const drag = pointerDragRef.current
       if (!drag) return
       if (!drag.active) {
+        // 双重判定：既要移动够远，也要按住够久。只满足一个就还是单击。
         const distance = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY)
-        if (distance < 5) return
+        if (distance < TAB_DRAG_DISTANCE) return
+        if (performance.now() - drag.startedAt < TAB_DRAG_HOLD_MS) return
         drag.active = true
         setDraggedTab(drag.path)
       }
@@ -1809,16 +1956,19 @@ export default function App() {
       const drag = pointerDragRef.current
       if (!drag) return
       pointerDragRef.current = null
-      if (drag.active) {
-        setDraggedTab(null)
-        setDropTarget(null)
-        suppressTabClickRef.current = true
-        const target = resolveDropTarget(event.clientX, event.clientY, drag.path)
-        if (target) reorderTab(drag.path, target.path, target.side)
-        window.setTimeout(() => {
-          suppressTabClickRef.current = false
-        }, 0)
-      }
+      if (!drag.active) return
+      setDraggedTab(null)
+      setDropTarget(null)
+      const target = resolveDropTarget(event.clientX, event.clientY, drag.path)
+      // 只有真的发生了"换位"才吞掉这次 click。
+      // 手抖几像素（没拖到别的标签上）应当算普通单击，否则单击切标签会被吞掉，
+      // 用户会以为界面卡死了（实测 5px 阈值时很常见）。
+      if (!target) return
+      reorderTab(drag.path, target.path, target.side)
+      suppressTabClickRef.current = true
+      window.setTimeout(() => {
+        suppressTabClickRef.current = false
+      }, 0)
     }
 
     const cancel = () => {
@@ -1870,8 +2020,7 @@ export default function App() {
     if (wasActive && next.length > 0) {
       switchTo(next[Math.min(index, next.length - 1)])
     }
-    delete scrollByPathRef.current[path]
-    delete cursorByPathRef.current[path]
+    // 光标/滚动记录留在内存里：本次会话内重新打开这个标签还能回到原位
     if (isExternalMarkdownPath(path)) {
       setExternalTabPaths((previous) =>
         previous.filter((candidate) => candidate !== path),
@@ -2060,7 +2209,7 @@ export default function App() {
     }
     if (isExternalMarkdownPath(path) && editor) {
       const body = editor.getMarkdown()
-      searchTextRef.current[path] = searchTextFor(path, body)
+      updateSearchText(path, body)
       try {
         await writeExternalBody(path, body)
         dirtyRef.current = false
@@ -2097,7 +2246,7 @@ export default function App() {
         frontmatterRef.current[path] = frontmatter
         raw = joinFrontmatter(frontmatter, body)
       }
-      searchTextRef.current[path] = searchTextFor(path, body)
+      updateSearchText(path, body)
       // 冲突判定：mtime 只是快速路径；mtime 变了再用内容哈希确认是否真的改了内容。
       const expectedMtime = fileMtimeRef.current[path]
       const expectedHash = fileHashRef.current[path]
@@ -2161,9 +2310,13 @@ export default function App() {
       setPlainSelection(0)
     } else {
       frontmatterRef.current[path] = parsed!.data
-      if (editorRef.current) loadMarkdownContent(editorRef.current, body)
+      if (editorRef.current) withSilentCursor(() => loadMarkdownContent(editorRef.current!, body))
     }
     searchTextRef.current[path] = searchTextFor(path, body)
+    delete docJsonRef.current[path]
+    if (!plain && editorRef.current) {
+      editorRef.current.commands.setTextSelection(1)
+    }
     await recordFileStamp(root, path)
     dirtyRef.current = false
     plainDirtyRef.current = false
@@ -2532,12 +2685,10 @@ export default function App() {
       })
       setItems(nextItems)
       syncMetaFromItems(nextItems)
-      const remappedExpanded = withAncestorFolders(
-        treeExpandedKeys.map((key) =>
-          key === oldPath || key.startsWith(`${oldPath}/`)
-            ? `${newPath}${key.slice(oldPath.length)}`
-            : key,
-        ),
+      const remappedExpanded = treeExpandedKeys.map((key) =>
+        key === oldPath || key.startsWith(`${oldPath}/`)
+          ? `${newPath}${key.slice(oldPath.length)}`
+          : key,
       )
       setTreeExpandedKeys(remappedExpanded)
       persistUiState({ treeExpanded: remappedExpanded })
@@ -2702,7 +2853,7 @@ export default function App() {
       setItems(nextItems)
       syncMetaFromItems(nextItems)
       if (movingFolder) {
-        const nextExpanded = withAncestorFolders(treeExpandedKeys.map(remapPath))
+        const nextExpanded = treeExpandedKeys.map(remapPath)
         if (targetFolder && !nextExpanded.includes(targetFolder)) {
           nextExpanded.push(targetFolder)
         }
@@ -2882,7 +3033,7 @@ export default function App() {
             } else {
               setActivePath('')
               setOpenPaths([])
-              if (editor) clearEditorContent(editor)
+              if (editor) withSilentCursor(() => clearEditorContent(editor!))
               setPreview('')
             }
           }
@@ -2968,7 +3119,7 @@ export default function App() {
         } else {
           setActivePath('')
           setOpenPaths(nextOpenPaths)
-          if (editor) clearEditorContent(editor)
+          if (editor) withSilentCursor(() => clearEditorContent(editor!))
           setPreview('')
         }
       } else {
@@ -3004,10 +3155,13 @@ export default function App() {
 
   itemsRef.current = items
 
-  const getSearchText = useCallback(
-    (path: string) => searchTextRef.current[path],
-    [],
-  )
+  const getSearchText = useCallback((path: string) => {
+    const cached = searchTextRef.current[path]
+    if (cached !== undefined) return cached
+    const text = searchTextFor(path, notesRef.current[path] ?? '')
+    searchTextRef.current[path] = text
+    return text
+  }, [])
 
   const changeSettings = (patch: Partial<AppSettings>) => {
     if (
@@ -3333,6 +3487,7 @@ export default function App() {
                           path,
                           startX: event.clientX,
                           startY: event.clientY,
+                          startedAt: performance.now(),
                           active: false,
                         }
                       }}
@@ -3427,6 +3582,45 @@ export default function App() {
                   className={`editor-scroll ${activeIsPlain ? 'plain-editor-scroll' : ''}`}
                   ref={scrollRef}
                   style={activeIsPlain ? undefined : editorStyle}
+                  onMouseUpCapture={() => {
+                    // PM 只在"选区变了"时才把状态同步回 DOM。点击空白处若算出的位置
+                    // 恰好等于当前选区，DOM 选区会停在旧位置（常见是文末的元素边界），
+                    // 紧接着输入就会跑到末尾。这里强制同步一次。
+                    if (!editor || activeIsPlain) return
+                    window.setTimeout(() => {
+                      try {
+                        if (editor.isDestroyed) return
+                        if (!editor.view.hasFocus()) return
+                        const anchor = document.getSelection()?.anchorNode
+                        const elementsOnly = !anchor || anchor.nodeType === Node.ELEMENT_NODE
+                        if (!elementsOnly) return
+                        const view = editor.view as unknown as {
+                          domSel?: { sync: (force?: boolean) => void }
+                        }
+                        view.domSel?.sync(true)
+                      } catch {
+                        // 编辑器已卸载/视图未就绪：忽略
+                      }
+                    }, 0)
+                  }}
+                  onMouseDownCapture={(event) => {
+                    // 点在正文两侧/下方的空白列：ProseMirror 收不到，按纵坐标算出行尾位置
+                    if (!editor || activeIsPlain) return
+                    const native = event.nativeEvent
+                    if (native.button !== 0) return
+                    const target = native.target as HTMLElement | null
+                    if (target?.closest('.mdynote-prosemirror')) return
+                    // 滚动条上的按下不算
+                    const scroller = scrollRef.current
+                    if (scroller && native.offsetX > scroller.clientWidth) return
+                    const pos = blankAreaPosition(editor.view, {
+                      x: native.clientX,
+                      y: native.clientY,
+                    })
+                    if (pos === null) return
+                    event.preventDefault()
+                    editor.chain().focus().setTextSelection(pos).run()
+                  }}
                 >
                   {activeIsPlain ? (
                     <div className="paper plain-paper">
