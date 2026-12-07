@@ -1428,15 +1428,22 @@ fn move_entry(root: String, path: String, target_folder: String) -> Result<Moved
   })
 }
 
-/// 启动页完成使命：显示主窗口，并关掉不透明的小启动窗。
+/// 启动页完成使命：按上次记忆的尺寸设置主窗口，再显示并聚焦。
 #[tauri::command]
-fn reveal_main(app: tauri::AppHandle) -> Result<(), String> {
+fn reveal_main(
+  app: tauri::AppHandle,
+  width: Option<f64>,
+  height: Option<f64>,
+) -> Result<(), String> {
   if let Some(main) = app.get_webview_window("main") {
+    if let (Some(width), Some(height)) = (width, height) {
+      // 小于窗口最小尺寸的值忽略，避免旧数据把窗口撑坏。
+      if width >= 900.0 && height >= 600.0 {
+        let _ = main.set_size(tauri::Size::Logical(tauri::LogicalSize::new(width, height)));
+      }
+    }
     main.show().map_err(|error| error.to_string())?;
     let _ = main.set_focus();
-  }
-  if let Some(splash) = app.get_webview_window("splash") {
-    let _ = splash.close();
   }
   Ok(())
 }

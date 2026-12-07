@@ -241,6 +241,45 @@ export function installPerfMonitor(editor: Editor): void {
     true,
   )
 
+  // ---- 选区变化（用于抓"选中一个字符后又弹回竖线"）----
+  editor.on('selectionUpdate', () => {
+    try {
+      if (editor.isDestroyed) return
+      const { from, to, empty } = editor.state.selection
+      const stack = new Error().stack ?? ''
+      const frames = stack
+        .split('\n')
+        .slice(1, 6)
+        .map((line) => line.trim().replace(/^at /, '').replace(/http:\/\/localhost:5173\/src\//, ''))
+        .join(' <- ')
+      push({
+        kind: 'selection',
+        ms: 0,
+        t: Date.now(),
+        detail: `from=${from} to=${to} empty=${empty} | ${frames}`,
+      })
+    } catch {
+      // 忽略
+    }
+  })
+
+  // ---- 点击（拖选后浏览器还会补发 click，可能把选区收掉）----
+  document.addEventListener(
+    'click',
+    (event) => {
+      const target = event.target as HTMLElement | null
+      push({
+        kind: 'click',
+        ms: 0,
+        t: Date.now(),
+        x: event.clientX,
+        y: event.clientY,
+        detail: `${target?.tagName}.${(target?.className || '').toString().slice(0, 24)} detail=${event.detail}`,
+      })
+    },
+    true,
+  )
+
   // ---- 长任务 ----
   try {
     new PerformanceObserver((list) => {

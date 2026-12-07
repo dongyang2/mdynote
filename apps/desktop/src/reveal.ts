@@ -3,6 +3,7 @@
  * 轻量入口，不依赖 React 主包；窗口还没准备好时短暂重试。
  */
 import { invoke } from '@tauri-apps/api/core'
+import { loadWindowSize } from './core/windowSize'
 
 let attempts = 0
 
@@ -11,8 +12,11 @@ function retry() {
   if (attempts < 300) window.setTimeout(tryReveal, 50)
 }
 
+const savedSize = loadWindowSize()
+const revealArgs = savedSize ? { width: savedSize.width, height: savedSize.height } : {}
+
 function tryReveal() {
-  void invoke('reveal_main').catch(retry)
+  void invoke('reveal_main', revealArgs).catch(retry)
 }
 
 if (typeof window !== 'undefined') {

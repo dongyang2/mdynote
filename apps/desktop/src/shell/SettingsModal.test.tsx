@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { SettingsModal } from './SettingsModal'
 import { DEFAULT_SETTINGS } from '../core/settings'
+import tauriConfig from '../../src-tauri/tauri.conf.json'
 
 let root: Root | null = null
 let container: HTMLDivElement | null = null
@@ -110,7 +111,8 @@ describe('设置 · 关于', () => {
 
     expect(tabLabels()).toContain('关于')
     expect(document.body.textContent).toContain('mdynote')
-    expect(document.body.textContent).toContain('版本 0.2.2')
+    // 版本号必须跟 tauri.conf.json 一致：曾经这里手抄过常量，升版本时会漂移。
+    expect(document.body.textContent).toContain(`版本 ${tauriConfig.version}`)
     expect(document.body.textContent).toContain('框架版本')
     expect(document.querySelector('.about-frameworks')).toBeNull()
 

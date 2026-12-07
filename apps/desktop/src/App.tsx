@@ -22,6 +22,7 @@ import {
 } from '@ant-design/icons'
 import appIcon from './assets/app-icon.png'
 import { invoke } from '@tauri-apps/api/core'
+import { loadWindowSize, saveWindowSize } from './core/windowSize'
 import { createExtensions } from './editor/extensions'
 import { Toolbar } from './editor/Toolbar'
 import { previewConflict, type ConflictPreview } from './core/diff'
@@ -287,6 +288,18 @@ function WindowControls() {
   )
 }
 
+async function captureWindowSize(): Promise<void> {
+  try {
+    const win = getCurrentWindow()
+    if (await win.isMaximized()) return
+    const [size, scale] = await Promise.all([win.innerSize(), win.scaleFactor()])
+    const logical = size.toLogical(scale)
+    saveWindowSize({ width: logical.width, height: logical.height })
+  } catch {
+    // 非 Tauri 环境或窗口已销毁：忽略。
+  }
+}
+
 function BootSplash() {
   return (
     <div className="boot-splash" role="status" aria-live="polite">
@@ -341,9 +354,14 @@ export default function App() {
       }
     }
 
+    const savedSize = loadWindowSize()
+    const revealArgs = savedSize
+      ? { width: savedSize.width, height: savedSize.height }
+      : {}
+
     const tryShow = () => {
       if (cancelled) return
-      void invoke('reveal_main').catch(retry)
+      void invoke('reveal_main', revealArgs).catch(retry)
     }
 
     tryShow()
@@ -1745,15 +1763,19 @@ export default function App() {
         })
       }
       const root = notebookRootRef.current
-      if (!root || !uiStateReadyRef.current) {
-        exit()
-        return
-      }
       const timeout = new Promise<void>((resolve) => {
         window.setTimeout(resolve, 800)
       })
+      const sizePromise = captureWindowSize()
+      if (!root || !uiStateReadyRef.current) {
+        void Promise.race([sizePromise, timeout]).finally(exit)
+        return
+      }
       void Promise.race([
-        saveNotebookUiState(root, uiSnapshotRef.current()).catch(() => undefined),
+        Promise.all([
+          saveNotebookUiState(root, uiSnapshotRef.current()).catch(() => undefined),
+          sizePromise,
+        ]),
         timeout,
       ]).finally(exit)
     }
@@ -3174,6 +3196,40 @@ export default function App() {
     return text
   }, [])
 
+  // 记住窗口大小：只在非最大化时保存，250ms 防抖，避免拖动边框时频繁写 localStorage。
+  useEffect(() => {
+    if (!isTauriRuntime()) return
+    let disposed = false
+    let timer = 0
+    let unlisten: (() => void) | undefined
+    const win = (() => {
+      try {
+        return getCurrentWindow()
+      } catch {
+        return null
+      }
+    })()
+    if (!win) return
+    const schedule = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        if (!disposed) void captureWindowSize()
+      }, 250)
+    }
+    void win
+      .onResized(schedule)
+      .then((stop) => {
+        if (disposed) stop()
+        else unlisten = stop
+      })
+      .catch(() => undefined)
+    return () => {
+      disposed = true
+      window.clearTimeout(timer)
+      unlisten?.()
+    }
+  }, [])
+
   const changeSettings = (patch: Partial<AppSettings>) => {
     if (
       patch.folderIdsEnabled !== undefined &&
@@ -3593,19 +3649,52 @@ export default function App() {
                   className={`editor-scroll ${activeIsPlain ? 'plain-editor-scroll' : ''}`}
                   ref={scrollRef}
                   style={activeIsPlain ? undefined : editorStyle}
-                  onMouseUpCapture={() => {
-                    // PM 只在"选区变了"时才把状态同步回 DOM。点击空白处若算出的位置
-                    // 恰好等于当前选区，DOM 选区会停在旧位置（常见是文末的元素边界），
-                    // 紧接着输入就会跑到末尾。这里强制同步一次。
+                  onMouseUpCapture={(event) => {
                     if (!editor || activeIsPlain) return
+                    if (event.nativeEvent.button !== 0) return
+                    const instance = editor
+                    // 1) 拖选一个很窄的字符时，移动距离可能不超过 ProseMirror 的 8px
+                    //    "拖拽"阈值，它会把 mouseup 当成单击、把选区收成光标。
+                    //    这里在捕获阶段记下 DOM 选区，稍后若被收掉就恢复。
+                    let dragged: { from: number; to: number } | null = null
+                    try {
+                      const selection = document.getSelection()
+                      if (selection && selection.rangeCount > 0 && !selection.isCollapsed) {
+                        const range = selection.getRangeAt(0)
+                        const view = instance.view
+                        if (
+                          view.dom.contains(range.startContainer) &&
+                          view.dom.contains(range.endContainer)
+                        ) {
+                          const from = view.posAtDOM(range.startContainer, range.startOffset)
+                          const to = view.posAtDOM(range.endContainer, range.endOffset)
+                          if (to > from) dragged = { from, to }
+                        }
+                      }
+                    } catch {
+                      dragged = null
+                    }
+                    // 用 0ms 定时器：PM 在自己的 mouseup 监听里把选区收掉之后才执行，
+                    // 且仍在下一帧绘制前恢复，不会看到"选中一下又弹回竖线"。
                     window.setTimeout(() => {
                       try {
-                        if (editor.isDestroyed) return
-                        if (!editor.view.hasFocus()) return
+                        if (instance.isDestroyed) return
+                        if (dragged) {
+                          const current = instance.state.selection
+                          if (current.empty && current.from >= dragged.from && current.from <= dragged.to) {
+                            instance.commands.setTextSelection(dragged)
+                            return
+                          }
+                          if (!current.empty) return
+                        }
+                        // 2) PM 只在"选区变了"时才把状态同步回 DOM。点击空白处若算出的位置
+                        //    恰好等于当前选区，DOM 选区会停在旧位置（元素边界），
+                        //    紧接着输入就会跑到末尾。这里强制同步一次。
+                        if (!instance.view.hasFocus()) return
                         const anchor = document.getSelection()?.anchorNode
                         const elementsOnly = !anchor || anchor.nodeType === Node.ELEMENT_NODE
                         if (!elementsOnly) return
-                        const view = editor.view as unknown as {
+                        const view = instance.view as unknown as {
                           domSel?: { sync: (force?: boolean) => void }
                         }
                         view.domSel?.sync(true)
