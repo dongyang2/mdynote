@@ -48,6 +48,7 @@ async function mountToolbar() {
         onDefaultsChange={() => {}}
         onInsertMath={() => {}}
         onInsertImage={() => {}}
+        onInsertTemplate={() => {}}
       />,
     )
   })

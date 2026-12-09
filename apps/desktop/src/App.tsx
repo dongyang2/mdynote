@@ -26,8 +26,19 @@ import { loadWindowSize, saveWindowSize } from './core/windowSize'
 import { createExtensions } from './editor/extensions'
 import { Toolbar } from './editor/Toolbar'
 import { previewConflict, type ConflictPreview } from './core/diff'
+import {
+  buildTemplateFileName,
+  TEMPLATE_DIR,
+  templatePath,
+  templateTitle,
+  type NoteTemplate,
+} from './core/templates'
+import { shouldAdoptRemote } from './core/remoteSync'
 import { installPerfMonitor } from './dev/perfMonitor'
 import { blankAreaPosition } from './editor/blankArea'
+import { mathPasteSlice } from './editor/mathPaste'
+import type { ResolvedPos, Slice } from '@tiptap/pm/model'
+import type { EditorView } from '@tiptap/pm/view'
 import { clearEditorContent, loadEditorJson, loadMarkdownContent } from './editor/content'
 import { TableOverlay } from './editor/TableOverlay'
 import {
@@ -46,6 +57,7 @@ import { GlobalSearchModal } from './shell/GlobalSearchModal'
 import { Outline } from './shell/Outline'
 import { StatusBar } from './shell/StatusBar'
 import { SettingsModal } from './shell/SettingsModal'
+import { TemplatePicker } from './shell/TemplatePicker'
 import { useResizableWidth } from './shell/useResizableWidth'
 import {
   buildTree,
@@ -79,9 +91,11 @@ import {
   moveNotebookFolder,
   openNotebook as openNotebookFolder,
   pickFolder,
+  listWorkspaceFiles,
   readNote,
   readNoteHash,
   readNoteModified,
+  readWorkspaceFile,
   removeFolderIds,
   renameNotebookEntry,
   revealNotebookPath,
@@ -397,6 +411,10 @@ export default function App() {
   settingsRef.current = settings
   const settingsParam = new URLSearchParams(window.location.search).get('settings')
   const [settingsOpen, setSettingsOpen] = useState(() => settingsParam !== null)
+  const [templateMode, setTemplateMode] = useState<'new' | 'insert' | null>(null)
+  const [templateFolder, setTemplateFolder] = useState('')
+  const [templateList, setTemplateList] = useState<NoteTemplate[]>([])
+  const [templateLoading, setTemplateLoading] = useState(false)
   const [sortKey, setSortKey] = useState<TreeSortKey>('created')
   const [sortOrder, setSortOrder] = useState<TreeSortOrder>('desc')
   const [outlineVisible, setOutlineVisible] = useState(true)
@@ -515,6 +533,13 @@ export default function App() {
   const dirtyRef = useRef(false)
   /** TXT 编辑器的脏标记（textarea 没有 ProseMirror 事务）。 */
   const plainDirtyRef = useRef(false)
+  /** 每篇笔记最后一次本地编辑的时间，用来判断"是否闲置超过 10 分钟"。 */
+  const lastEditAtRef = useRef<Record<string, number>>({})
+  /** 远端变化提示去重：path -> 已提示过的签名。 */
+  const remoteNoticeRef = useRef<Record<string, string>>({})
+  const remoteCheckingRef = useRef(false)
+  const remoteCheckRef = useRef<() => Promise<void>>(async () => {})
+  const openPathsRef = useRef<string[]>([])
   /** meta.yaml 有只更新了内存、还没落盘的改动。 */
   const metaDirtyRef = useRef(false)
   /** 打开过的笔记的 ProseMirror JSON 缓存：切回时避免重新解析 Markdown。 */
@@ -555,6 +580,7 @@ export default function App() {
   const externalTabPathsRef = useRef<string[]>(externalTabPaths)
   externalTabPathsRef.current = externalTabPaths
   notebookRootRef.current = notebookRoot
+  openPathsRef.current = openPaths
   resolveImageSrcRef.current = (src) =>
     isExternalMarkdownPath(activeRef.current)
       ? resolveExternalImage(src, activeRef.current)
@@ -577,11 +603,31 @@ export default function App() {
         class: 'mdynote-prosemirror',
         spellcheck: 'false',
       },
+      // 粘贴纯文本里的 $...$ / $$...$$ / \(...\) / \[...\] 时转成公式节点
+      clipboardTextParser: (text: string, $context: ResolvedPos): Slice | null =>
+        mathPasteSlice(text, $context),
+      handleDOMEvents: {
+        paste: (view: EditorView, event: Event) => {
+          const clipboard = (event as ClipboardEvent).clipboardData
+          if (!clipboard) return false
+          const text = clipboard.getData('text/plain')
+          if (!text.trim()) return false
+          const slice = mathPasteSlice(text, view.state.selection.$from)
+          if (!slice) return false
+          event.preventDefault()
+          view.dispatch(view.state.tr.replaceSelection(slice).scrollIntoView())
+          return true
+        },
+      },
     },
     onUpdate: () => {
+      // 程序性加载内容（切标签、采用远端版本）不算本地编辑：
+      // 既不能置脏触发自动保存，也不能刷新"最后编辑时间"（否则永远不满足闲置条件）。
+      if (silentCursorRef.current) return
       // 序列化 Markdown 很贵（大笔记 ~2.5ms/次），按键路径上只记脏标记：
       // 真正需要正文时再从 editor 取（保存、切标签都会现取）。
       dirtyRef.current = true
+      if (activeRef.current) lastEditAtRef.current[activeRef.current] = Date.now()
       if (showPreviewRef.current && !previewFrameRef.current) {
         previewFrameRef.current = window.requestAnimationFrame(() => {
           previewFrameRef.current = 0
@@ -619,6 +665,18 @@ export default function App() {
       }
     }
     debugWindow.__editor = editor
+    const devWindow = window as unknown as Record<string, unknown>
+    devWindow.__remoteCheck = () => remoteCheckRef.current()
+    devWindow.__remoteDebug = () => ({
+      paths: openPathsRef.current,
+      active: activeRef.current,
+      mtime: { ...fileMtimeRef.current },
+      hash: { ...fileHashRef.current },
+      edit: { ...lastEditAtRef.current },
+      notices: { ...remoteNoticeRef.current },
+      runs: (devWindow.__remoteRuns as number) ?? 0,
+      lastError: devWindow.__remoteLastError ?? null,
+    })
     if (editor) installPerfMonitor(editor)
     debugWindow.__cursorDebug = {
       cursor: cursorByPathRef,
@@ -2180,6 +2238,122 @@ export default function App() {
     requestRename(path)
   }
 
+  // ---------------- 模板（.mdynote/mold/*.md） ----------------
+
+  const refreshTemplates = async () => {
+    const root = notebookRootRef.current
+    if (!root) {
+      setTemplateList([])
+      return
+    }
+    const names = await listWorkspaceFiles(root, TEMPLATE_DIR).catch(() => [])
+    setTemplateList(names.map((name) => ({ name, path: templatePath(name) })))
+  }
+
+  const openTemplatePicker = async (mode: 'new' | 'insert', folder = '') => {
+    if (!notebookRootRef.current) {
+      message.info('请先打开笔记区')
+      return
+    }
+    setTemplateMode(mode)
+    setTemplateFolder(folder)
+    setTemplateLoading(true)
+    try {
+      await refreshTemplates()
+    } finally {
+      setTemplateLoading(false)
+    }
+  }
+
+  const closeTemplatePicker = () => {
+    setTemplateMode(null)
+    setTemplateFolder('')
+  }
+
+  const createNoteFromTemplate = async (template: NoteTemplate) => {
+    const root = notebookRootRef.current
+    if (!root) return
+    try {
+      const raw = await readWorkspaceFile(root, template.path)
+      const body = splitFrontmatter(raw).body
+      const title = templateTitle(template.name)
+      const fileName = uniqueChildPath(itemsRef.current, templateFolder, `${title}.md`)
+        .split('/')
+        .pop()!
+        .replace(/\.md$/i, '')
+      const entry = await createNoteFile(root, templateFolder, fileName)
+      const item = { ...entryToItem(entry), id: newStableId() }
+      const nextItems = [...itemsRef.current, item]
+      setItems(nextItems)
+      syncMetaFromItems(nextItems)
+      notesRef.current[item.path] = body
+      frontmatterRef.current[item.path] = { title, id: item.id }
+      await writeNote(root, item.path, joinFrontmatter({ title, id: item.id }, body))
+      closeTemplatePicker()
+      switchTo(item.path)
+      expandTreeForPath(item.path)
+      message.success(`已按模板「${title}」新建文件`)
+    } catch (error) {
+      message.error(`按模板新建失败：${String(error)}`)
+    }
+  }
+
+  const insertTemplateAtEnd = async (template: NoteTemplate) => {
+    const root = notebookRootRef.current
+    const path = activeRef.current
+    if (!root || !path) {
+      message.info('请先打开一篇笔记')
+      return
+    }
+    try {
+      const raw = await readWorkspaceFile(root, template.path)
+      const body = splitFrontmatter(raw).body
+      if (isPlainTextPath(path)) {
+        const current = plainTextRef.current
+        const next = `${current}${current === '' || current.endsWith('\n') ? '' : '\n\n'}${body}`
+        plainTextRef.current = next
+        setPlainText(next)
+        plainDirtyRef.current = true
+        lastEditAtRef.current[path] = Date.now()
+      } else if (editorRef.current) {
+        editorRef.current
+          .chain()
+          .focus('end')
+          .insertContent(`\n\n${body}`, { contentType: 'markdown' } as never)
+          .run()
+      }
+      closeTemplatePicker()
+      message.success(`已插入模板「${templateTitle(template.name)}」`)
+    } catch (error) {
+      message.error(`插入模板失败：${String(error)}`)
+    }
+  }
+
+  const saveCurrentAsTemplate = async (name: string, body: string) => {
+    const root = notebookRootRef.current
+    if (!root) return
+    const fileName = buildTemplateFileName(name)
+    try {
+      await writeWorkspaceFile(root, templatePath(fileName), body)
+      await refreshTemplates()
+      message.success(`模板已保存：${fileName}`)
+    } catch (error) {
+      message.error(`保存模板失败：${String(error)}`)
+    }
+  }
+
+  const deleteTemplate = async (template: NoteTemplate) => {
+    const root = notebookRootRef.current
+    if (!root) return
+    try {
+      await deleteNotebookEntry(root, template.path)
+      await refreshTemplates()
+      message.success(`已删除模板：${templateTitle(template.name)}`)
+    } catch (error) {
+      message.error(`删除模板失败：${String(error)}`)
+    }
+  }
+
   const saveAsMarkdown = (path: string) => {
     const external = isExternalMarkdownPath(path)
     const item = items.find((candidate) => candidate.path === path)
@@ -2488,6 +2662,135 @@ export default function App() {
     }, 900)
     return () => window.clearTimeout(timer)
   }, [notebookRoot, activePath, plainText])
+
+  // 远端同步（Syncthing 等）：轮询已打开标签的磁盘 mtime/hash。
+  // - 闲置超过 10 分钟（或无本地改动）：直接把磁盘上的新内容用掉，不弹冲突；
+  // - 最近有本地改动：保留现场，保存时仍走冲突弹窗；
+  // - 磁盘文件被删除：提示一次，本地内容保留。
+  const remoteCheckBody = async () => {
+    const root = notebookRootRef.current
+    const currentEditor = editorRef.current
+    if (!root || !currentEditor || remoteCheckingRef.current) return
+    if (import.meta.env.DEV) {
+      const devWindow = window as unknown as Record<string, unknown>
+      devWindow.__remoteRuns = ((devWindow.__remoteRuns as number) ?? 0) + 1
+    }
+    remoteCheckingRef.current = true
+    try {
+      const paths = openPathsRef.current.filter(
+        (path) => path && !isExternalMarkdownPath(path),
+      )
+      for (const path of paths) {
+        if (conflictPathRef.current === path) continue
+        try {
+          const diskMtime = await readNoteModified(root, path)
+          const knownMtime = fileMtimeRef.current[path]
+          if (!knownMtime || diskMtime === knownMtime) continue
+          const diskHash = await readNoteHash(root, path)
+          if (!diskHash) continue
+          if (fileHashRef.current[path] === diskHash) {
+            // 只是 mtime 变了，内容没动
+            fileMtimeRef.current[path] = diskMtime
+            continue
+          }
+          if (path === activeRef.current) {
+            if (
+              !shouldAdoptRemote({
+                dirty: dirtyRef.current || plainDirtyRef.current,
+                lastLocalEditAt: lastEditAtRef.current[path] ?? 0,
+                now: Date.now(),
+              })
+            ) {
+              const signature = `changed:${diskHash}`
+              if (remoteNoticeRef.current[path] !== signature) {
+                remoteNoticeRef.current[path] = signature
+                message.info(
+                  `《${titleForPath(path)}》在磁盘上有新内容；因为有最近的本地改动，保存时会提示冲突`,
+                )
+              }
+              continue
+            }
+            if (dirtyRef.current || plainDirtyRef.current) continue
+            const raw = await readNote(root, path)
+            const plain = isPlainTextPath(path)
+            const parsed = plain ? null : splitFrontmatter(raw)
+            const body = plain ? raw : parsed!.body
+            const before = plain ? plainTextRef.current : currentEditor.getMarkdown()
+            const cursor = plain ? 0 : currentEditor.state.selection.from
+            notesRef.current[path] = body
+            if (plain) {
+              frontmatterRef.current[path] = {}
+              plainTextRef.current = body
+              setPlainText(body)
+              setPlainSelection(0)
+            } else {
+              frontmatterRef.current[path] = parsed!.data
+              withSilentCursor(() => {
+                loadMarkdownContent(currentEditor, body)
+                currentEditor.commands.setTextSelection(
+                  Math.min(Math.max(1, cursor), currentEditor.state.doc.content.size),
+                )
+              })
+              docJsonRef.current[path] = { body, json: currentEditor.getJSON() }
+            }
+            fileMtimeRef.current[path] = diskMtime
+            fileHashRef.current[path] = diskHash
+            dirtyRef.current = false
+            plainDirtyRef.current = false
+            const diff = plain ? null : previewConflict(before, body)
+            message.info(
+              diff
+                ? `《${titleForPath(path)}》已加载远端更新（第 ${diff.startLine} 行起有改动）`
+                : `《${titleForPath(path)}》已加载远端更新`,
+            )
+            continue
+          }
+          // 非活动标签：清内存缓存，切过去时直接读磁盘
+          delete notesRef.current[path]
+          delete docJsonRef.current[path]
+          fileMtimeRef.current[path] = diskMtime
+          fileHashRef.current[path] = diskHash
+          const signature = `changed:${diskHash}`
+          if (remoteNoticeRef.current[path] !== signature) {
+            remoteNoticeRef.current[path] = signature
+            message.info(`《${titleForPath(path)}》已同步远端更新，切到该标签时会读取新内容`)
+          }
+        } catch (error) {
+          if (import.meta.env.DEV) {
+            ;(window as unknown as Record<string, unknown>).__remoteLastError = String(error)
+          }
+          // 读不到文件：按远端删除处理，本地内容保留，只提示一次
+          if (remoteNoticeRef.current[path] !== 'deleted') {
+            remoteNoticeRef.current[path] = 'deleted'
+            message.warning(
+              `《${titleForPath(path)}》在磁盘上已被删除；本地标签内容保留，保存会重新创建文件`,
+            )
+          }
+          delete notesRef.current[path]
+          delete docJsonRef.current[path]
+        }
+      }
+    } finally {
+      remoteCheckingRef.current = false
+    }
+  }
+  remoteCheckRef.current = remoteCheckBody
+
+  useEffect(() => {
+    if (!notebookRoot) return
+    const timer = window.setInterval(() => {
+      void remoteCheckRef.current()
+    }, 15000)
+    // 切回客户端时立刻查一次，Syncthing 在后台同步过来的改动不用等轮询
+    const onFocus = () => {
+      void remoteCheckRef.current()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [notebookRoot])
 
   // 卸载时清掉挂着的防抖/动画帧。
   useEffect(
@@ -3383,6 +3686,7 @@ export default function App() {
     selectionEnd: number,
   ) => {
     plainDirtyRef.current = true
+    if (activeRef.current) lastEditAtRef.current[activeRef.current] = Date.now()
     plainTextRef.current = value
     setPlainText(value)
     setPlainSelection(selectionStart)
@@ -3504,6 +3808,7 @@ export default function App() {
               onGlobalSearch={() => setGlobalSearchOpen(true)}
               onNewNote={createNote}
               onNewFolder={createFolder}
+              onNewFromTemplate={(folder) => void openTemplatePicker('new', folder)}
               onSaveAs={saveAsMarkdown}
               onReveal={revealInFileSystem}
               renameRequest={renameRequest}
@@ -3612,6 +3917,7 @@ export default function App() {
                     onDefaultsChange={changeSettings}
                     onInsertMath={insertMath}
                     onInsertImage={() => void insertImage()}
+                    onInsertTemplate={() => void openTemplatePicker('insert')}
                   />
                 )}
                 <FindBar
@@ -3733,6 +4039,7 @@ export default function App() {
                         onChange={(event) => {
                           const value = event.target.value
                           plainDirtyRef.current = true
+                          if (activeRef.current) lastEditAtRef.current[activeRef.current] = Date.now()
                           plainTextRef.current = value
                           setPlainText(value)
                           setPlainSelection(event.target.selectionStart)
@@ -3959,6 +4266,27 @@ export default function App() {
           getSearchText={getSearchText}
           onOpenNote={openSearchResult}
           onClose={() => setGlobalSearchOpen(false)}
+        />
+
+        <TemplatePicker
+          open={templateMode !== null}
+          mode={templateMode ?? 'insert'}
+          templates={templateList}
+          loading={templateLoading}
+          currentBody={
+            templateMode && activePath
+              ? isPlainTextPath(activePath)
+                ? plainText
+                : editor?.getMarkdown() ?? ''
+              : null
+          }
+          onPick={(template) => {
+            if (templateMode === 'new') void createNoteFromTemplate(template)
+            else void insertTemplateAtEnd(template)
+          }}
+          onSaveAsTemplate={(name, body) => saveCurrentAsTemplate(name, body)}
+          onDeleteTemplate={(template) => deleteTemplate(template)}
+          onClose={closeTemplatePicker}
         />
 
         <SettingsModal

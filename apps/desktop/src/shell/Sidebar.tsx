@@ -57,6 +57,7 @@ interface SidebarProps {
   onGlobalSearch: () => void
   onNewNote: (parentPath: string) => void
   onNewFolder: (parentPath: string) => void
+  onNewFromTemplate: (parentPath: string) => void
   onSaveAs: (path: string) => void
   onReveal: (path: string) => void
   onDelete: (path: string) => void
@@ -82,6 +83,7 @@ export function Sidebar({
   onGlobalSearch,
   onNewNote,
   onNewFolder,
+  onNewFromTemplate,
   onSaveAs,
   onReveal,
   onDelete,
@@ -533,6 +535,7 @@ export function Sidebar({
     onOpen,
     onNewNote,
     onNewFolder,
+    onNewFromTemplate,
     onSaveAs,
     onReveal,
     onDelete,
@@ -545,6 +548,7 @@ export function Sidebar({
     onOpen,
     onNewNote,
     onNewFolder,
+    onNewFromTemplate,
     onSaveAs,
     onReveal,
     onDelete,
@@ -585,6 +589,7 @@ export function Sidebar({
               ...undoItems,
               { key: 'newNote', label: '新建文件' },
               { key: 'newFolder', label: '新建文件夹' },
+              { key: 'newFromTemplate', label: '按模板新建文件' },
               { type: 'divider' as const },
               { key: 'reveal', label: '在文件系统中显示' },
               { key: 'rename', label: '重命名' },
@@ -617,6 +622,7 @@ export function Sidebar({
               if (key === 'undoMove') callbacks.onUndoMove()
               if (key === 'newNote') callbacks.onNewNote(data.key)
               if (key === 'newFolder') callbacks.onNewFolder(data.key)
+              if (key === 'newFromTemplate') callbacks.onNewFromTemplate(data.key)
               if (key === 'saveAs') callbacks.onSaveAs(data.key)
               if (key === 'reveal') callbacks.onReveal(data.key)
               if (key === 'rename') startRename(data.key)
@@ -851,6 +857,7 @@ export function Sidebar({
                   : []),
                 { key: 'newNote', label: '新建文件' },
                 { key: 'newFolder', label: '新建文件夹' },
+                { key: 'newFromTemplate', label: '按模板新建文件' },
                 { type: 'divider' as const },
                 { key: 'refresh', label: '刷新' },
               ]}
@@ -858,6 +865,7 @@ export function Sidebar({
                 if (key === 'undoMove') onUndoMove()
                 if (key === 'newNote') onNewNote('')
                 if (key === 'newFolder') onNewFolder('')
+                if (key === 'newFromTemplate') onNewFromTemplate('')
                 if (key === 'refresh') onRefresh()
                 setBlankMenu(null)
               }}

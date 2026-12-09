@@ -131,6 +131,11 @@ export async function readWorkspaceFile(root: string, path: string): Promise<str
   return invoke<string>('read_workspace_file', { root, path })
 }
 
+/** 列出笔记区某个子目录里的文件（只返回文件名，不递归）。 */
+export async function listWorkspaceFiles(root: string, dir: string): Promise<string[]> {
+  return invoke<string[]>('list_workspace_files', { root, dir })
+}
+
 export async function writeWorkspaceFile(
   root: string,
   path: string,

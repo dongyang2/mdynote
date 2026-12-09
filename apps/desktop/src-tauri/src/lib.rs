@@ -1160,6 +1160,28 @@ fn write_workspace_file(root: String, path: String, content: String) -> Result<(
   fs::write(&target, content).map_err(|error| format!("写入失败：{error}"))
 }
 
+/// 列出笔记区里某个子目录下的文件（只返回文件名，不递归）。目录不存在时返回空列表。
+#[tauri::command]
+fn list_workspace_files(root: String, dir: String) -> Result<Vec<String>, String> {
+  let absolute = safe_join(&root, &dir)?;
+  if !absolute.is_dir() {
+    return Ok(Vec::new());
+  }
+  let mut names = Vec::new();
+  for entry in fs::read_dir(&absolute).map_err(|error| format!("读取目录失败：{error}"))? {
+    let entry = entry.map_err(|error| format!("读取目录失败：{error}"))?;
+    if !entry.file_type().map(|kind| kind.is_file()).unwrap_or(false) {
+      continue;
+    }
+    let name = entry.file_name().to_string_lossy().to_string();
+    if name.to_lowercase().ends_with(".md") {
+      names.push(name);
+    }
+  }
+  names.sort_by(|left, right| left.to_lowercase().cmp(&right.to_lowercase()));
+  Ok(names)
+}
+
 #[tauri::command]
 fn read_note(root: String, path: String) -> Result<String, String> {
   let absolute = safe_join(&root, &path)?;
@@ -1590,7 +1612,8 @@ pub fn run() {
       reveal_path,
       open_external_url,
       note_modified,
-      note_hash
+      note_hash,
+      list_workspace_files
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
@@ -1620,6 +1643,28 @@ mod tests {
     assert!(value > 0);
     // 不存在的文件要报错（前端会吞掉并当作“无法比对”）
     assert!(note_modified(root.to_string_lossy().to_string(), "没有.md".into()).is_err());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn lists_workspace_files_in_dir() {
+    let root = temp_dir();
+    fs::create_dir_all(root.join(".mdynote").join("mold")).unwrap();
+    fs::write(root.join(".mdynote").join("mold").join("b.md"), "b").unwrap();
+    fs::write(root.join(".mdynote").join("mold").join("a.md"), "a").unwrap();
+    fs::write(root.join(".mdynote").join("mold").join("x.txt"), "x").unwrap();
+    let names = list_workspace_files(
+      root.to_string_lossy().to_string(),
+      ".mdynote/mold".into(),
+    )
+    .unwrap();
+    assert_eq!(names, vec!["a.md", "b.md"]);
+    let empty = list_workspace_files(
+      root.to_string_lossy().to_string(),
+      ".mdynote/none".into(),
+    )
+    .unwrap();
+    assert!(empty.is_empty());
     fs::remove_dir_all(root).unwrap();
   }
 

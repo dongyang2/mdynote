@@ -2600,3 +2600,59 @@ body.resizing * {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* ---------- template picker ---------- */
+
+.template-save {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.template-hint {
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: #8a857c;
+}
+
+.template-list {
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid #e7e2d9;
+  border-radius: 6px;
+}
+
+.template-loading {
+  padding: 24px;
+  text-align: center;
+}
+
+.template-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+}
+
+.template-item + .template-item {
+  border-top: 1px dashed #e7e2d9;
+}
+
+.template-open {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 6px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.template-open:hover {
+  background: #f3f0e9;
+}

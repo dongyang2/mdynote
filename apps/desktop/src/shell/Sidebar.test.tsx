@@ -56,6 +56,7 @@ async function renderSidebar(
         onGlobalSearch={vi.fn()}
         onNewNote={vi.fn()}
         onNewFolder={vi.fn()}
+        onNewFromTemplate={vi.fn()}
         onSaveAs={vi.fn()}
         onReveal={vi.fn()}
         onRenameEntry={vi.fn(async () => true)}

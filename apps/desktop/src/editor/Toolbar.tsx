@@ -8,6 +8,7 @@ import {
   OrderedListOutlined,
   PictureOutlined,
   RedoOutlined,
+  SnippetsOutlined,
   StrikethroughOutlined,
   UndoOutlined,
   UnorderedListOutlined,
@@ -26,6 +27,7 @@ interface ToolbarProps {
   onDefaultsChange: (patch: Partial<AppSettings>) => void
   onInsertMath: (kind: 'inline' | 'block') => void
   onInsertImage: () => void
+  onInsertTemplate: () => void
 }
 
 export function Toolbar({
@@ -34,6 +36,7 @@ export function Toolbar({
   onDefaultsChange,
   onInsertMath,
   onInsertImage,
+  onInsertTemplate,
 }: ToolbarProps) {
   const [, force] = useReducer((x: number) => x + 1, 0)
 
@@ -118,6 +121,15 @@ export function Toolbar({
       <Divider orientation="vertical" />
 
       <div className="toolbar-group">
+        <Tooltip title="插入模板（追加到正文末尾）">
+          <Button
+            size="small"
+            type="text"
+            icon={<SnippetsOutlined />}
+            title="插入模板"
+            onClick={onInsertTemplate}
+          />
+        </Tooltip>
         <Select
           size="small"
           value={blockValue}
