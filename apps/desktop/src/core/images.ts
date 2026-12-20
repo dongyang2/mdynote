@@ -108,6 +108,67 @@ export async function pickNotebookImage(
   })
 }
 
+/** MainActivity 注入的 JS 桥：打开系统图库。 */
+interface GalleryBridge {
+  openGallery: (id: string) => void
+}
+
+function galleryBridge(): GalleryBridge | null {
+  const candidate = (window as unknown as { mdynoteAndroid?: Partial<GalleryBridge> }).mdynoteAndroid
+  if (candidate && typeof candidate.openGallery === 'function') return candidate as GalleryBridge
+  return null
+}
+
+/** 调系统图库（ACTION_PICK + MediaStore），返回选中的 content:// URI；取消返回 null。 */
+function pickGalleryImageUriAndroid(bridge: GalleryBridge): Promise<string | null> {
+  return new Promise((resolve) => {
+    const id = `g${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+    const holder = window as unknown as {
+      __mdynoteGalleryResult?: (callbackId: string, uri: string | null) => void
+    }
+    const finish = (uri: string | null) => {
+      if (holder.__mdynoteGalleryResult === onResult) delete holder.__mdynoteGalleryResult
+      window.clearTimeout(timer)
+      resolve(uri)
+    }
+    const onResult = (callbackId: string, uri: string | null) => {
+      if (callbackId !== id) return
+      finish(uri)
+    }
+    // 用户可能一直不选就退出去，给个兜底超时
+    const timer = window.setTimeout(() => finish(null), 10 * 60 * 1000)
+    holder.__mdynoteGalleryResult = onResult
+    bridge.openGallery(id)
+  })
+}
+
+/**
+ * Android 专用：插入图片。
+ * 优先打开系统「图库」（MainActivity 发的 ACTION_PICK，结果经 JS 桥返回）；
+ * 桥不在（旧包/非 Android）才退回 SAF（桌面端的 rfd 对话框在 Android 上是空垫片）。
+ */
+export async function pickNotebookImageAndroid(
+  root: string,
+  notePath: string,
+): Promise<SavedImage | null> {
+  const bridge = galleryBridge()
+  if (bridge) {
+    const uri = await pickGalleryImageUriAndroid(bridge)
+    if (!uri) return null
+    return invoke<SavedImage | null>('save_notebook_image_from_uri_android', {
+      root,
+      notePath,
+      stamp: imageTimestamp(),
+      uri,
+    })
+  }
+  return invoke<SavedImage | null>('pick_notebook_image_android', {
+    root,
+    notePath,
+    stamp: imageTimestamp(),
+  })
+}
+
 /** 右键「复制」：把 .img 里的图片写进系统剪贴板。 */
 export async function copyNotebookImage(
   root: string,
@@ -252,6 +313,30 @@ export function notebookImagePath(
 }
 
 /** 编辑器渲染时把相对路径换成 Tauri asset URL；保存 Markdown 时仍用原始相对路径。 */
+/**
+ * Android 上的笔记区根是一个 FsUri 的 JSON（形如 {"uri":"content://…",…}），
+ * 桌面端则是普通路径。用这个形状差异做运行时判别，不需要额外的平台插件。
+ */
+export function isUriRoot(root: string): boolean {
+  return root.trimStart().startsWith('{')
+}
+
+/**
+ * 把「根 + 当前笔记 + 图片 src」编码进自定义协议 URL。
+ *
+ * 路径归一化（../../.img/x.png、百分号编码、绝对路径）全部留在 Rust 端做，
+ * 前端只负责拼 URL——否则同一套规则要在两边各维护一份，迟早不一致。
+ */
+export function uriImageUrl(root: string, notePath: string, src: string): string {
+  if (/^(https?:|data:|blob:)/i.test(src)) return src
+  const payload = JSON.stringify({ r: root, n: notePath, s: src })
+  const bytes = new TextEncoder().encode(payload)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  const base64 = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  return convertFileSrc(base64, 'mdimg')
+}
+
 export function resolveNotebookImage(
   src: string,
   root: string,
@@ -259,6 +344,8 @@ export function resolveNotebookImage(
 ): string {
   if (!src || !root || !notePath) return src
   if (!isTauriRuntime()) return src
+  // Android：根是 SAF URI，没有可用绝对路径，走自定义协议
+  if (isUriRoot(root)) return uriImageUrl(root, notePath, src)
   const absolute = notebookImagePath(root, notePath, src)
   return absolute ? convertFileSrc(absolute) : src
 }

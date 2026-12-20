@@ -13,7 +13,15 @@ function retry() {
 }
 
 const savedSize = loadWindowSize()
-const revealArgs = savedSize ? { width: savedSize.width, height: savedSize.height } : {}
+const revealArgs = savedSize
+  ? {
+      width: savedSize.width,
+      height: savedSize.height,
+      ...(savedSize.x !== undefined && savedSize.y !== undefined
+        ? { x: savedSize.x, y: savedSize.y }
+        : {}),
+    }
+  : {}
 
 function tryReveal() {
   void invoke('reveal_main', revealArgs).catch(retry)

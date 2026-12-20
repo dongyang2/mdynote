@@ -153,3 +153,30 @@ export async function exitApp(): Promise<void> {
 export async function removeFolderIds(root: string): Promise<number> {
   return invoke<number>('remove_folder_ids', { root })
 }
+
+export interface NotePathMove {
+  oldPath: string
+  newPath: string
+}
+
+/** 登记要监听的外部文件（独立打开的文件标签），内容变化会单独通知。 */
+export async function setExternalWatchFiles(paths: string[]): Promise<void> {
+  await invoke('set_external_watch_files', { paths })
+}
+
+/** 开始监听当前 Windows 笔记区的路径和内容变化。 */
+export async function startNotebookWatch(root: string): Promise<void> {
+  await invoke('start_notebook_watch', { root })
+}
+
+export async function stopNotebookWatch(): Promise<void> {
+  await invoke('stop_notebook_watch')
+}
+
+/** 路径变化后同步图片链接和 images.json；不对应旧路径的笔记传空数组。 */
+export async function applyNotePathMoves(
+  root: string,
+  moves: NotePathMove[],
+): Promise<void> {
+  await invoke('apply_note_path_moves', { root, moves })
+}

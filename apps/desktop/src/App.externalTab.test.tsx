@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import App from './App'
 
 const mocks = vi.hoisted(() => ({
-  openMarkdownFile: vi.fn(),
+  openTextFile: vi.fn(),
   readMarkdownFile: vi.fn(),
   writeMarkdownFile: vi.fn(),
 }))
@@ -13,9 +13,27 @@ const drag = vi.hoisted(() => ({
   handler: null as null | ((event: { payload: { type: string; paths: string[] } }) => void),
 }))
 
+const disk = vi.hoisted(() => ({
+  mtime: 0,
+  hash: '',
+  readNoteModified: vi.fn(),
+  readNoteHash: vi.fn(),
+  writeNote: vi.fn(),
+}))
+
 vi.mock('./core/externalFile', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./core/externalFile')>()
   return { ...actual, ...mocks }
+})
+
+vi.mock('./core/notebook', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./core/notebook')>()
+  return {
+    ...actual,
+    readNoteModified: disk.readNoteModified,
+    readNoteHash: disk.readNoteHash,
+    writeNote: disk.writeNote,
+  }
 })
 
 vi.mock('@tauri-apps/api/webview', () => ({
@@ -64,7 +82,7 @@ async function openFromMenu() {
     await new Promise((resolve) => setTimeout(resolve, 0))
   })
   const item = [...document.querySelectorAll<HTMLElement>('.ant-dropdown-menu-item')].find(
-    (element) => element.textContent?.includes('打开 Markdown 文件'),
+    (element) => element.textContent?.includes('打开文件'),
   )
   await act(async () => {
     item!.click()
@@ -74,10 +92,15 @@ async function openFromMenu() {
 
 beforeEach(() => {
   localStorage.clear()
-  mocks.openMarkdownFile.mockReset()
+  mocks.openTextFile.mockReset()
   mocks.readMarkdownFile.mockReset()
   mocks.writeMarkdownFile.mockReset()
   mocks.writeMarkdownFile.mockResolvedValue(undefined)
+  disk.mtime = 0
+  disk.hash = ''
+  disk.readNoteModified.mockReset().mockImplementation(async () => disk.mtime)
+  disk.readNoteHash.mockReset().mockImplementation(async () => disk.hash)
+  disk.writeNote.mockReset().mockResolvedValue(undefined)
   drag.handler = null
   Object.defineProperty(window, '__TAURI_INTERNALS__', {
     configurable: true,
@@ -93,7 +116,7 @@ afterEach(async () => {
 
 describe('external Markdown tabs', () => {
   it('opens as a tab with outline, stays out of the tree, and saves back to disk', async () => {
-    mocks.openMarkdownFile.mockResolvedValue({
+    mocks.openTextFile.mockResolvedValue({
       path: EXTERNAL_PATH,
       name: 'external.md',
       content: EXTERNAL_CONTENT,
@@ -128,6 +151,43 @@ describe('external Markdown tabs', () => {
     expect(savedContent).toContain('（编辑）')
   })
 
+  it('把纯文本（json/txt 等）当文本打开，保存时不加 frontmatter', async () => {
+    mocks.openTextFile.mockResolvedValue({
+      path: 'E:\\notes\\data.json',
+      name: 'data.json',
+      content: '{"a":1}',
+    })
+    await mountApp()
+    await openFromMenu()
+
+    expect(container!.querySelector('.tab.active .tab-title')?.textContent).toBe('data')
+    const textarea = container!.querySelector<HTMLTextAreaElement>('.plain-textarea')
+    expect(textarea).not.toBeNull()
+    expect(textarea!.value).toBe('{"a":1}')
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!
+      setter.call(textarea!, '{"a":2}')
+      textarea!.dispatchEvent(new Event('input', { bubbles: true }))
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+
+    expect(mocks.writeMarkdownFile).toHaveBeenCalledTimes(1)
+    const [savedPath, savedContent] = mocks.writeMarkdownFile.mock.calls[0]
+    expect(savedPath).toBe('E:\\notes\\data.json')
+    expect(savedContent).toBe('{"a":2}')
+  })
+
   it('restores remembered files and silently skips missing paths', async () => {
     localStorage.setItem(
       'mdynote.externalTabs.v1',
@@ -153,6 +213,200 @@ describe('external Markdown tabs', () => {
     expect(document.body.textContent).not.toContain('not found')
   })
 
+  it('外部文件磁盘内容变了（本地无改动）：直接采用磁盘，不弹冲突框', async () => {
+    localStorage.setItem(
+      'mdynote.externalTabs.v1',
+      JSON.stringify({ version: 1, paths: [EXTERNAL_PATH], active: EXTERNAL_PATH }),
+    )
+    disk.mtime = 1000
+    disk.hash = 'h1'
+    mocks.readMarkdownFile.mockResolvedValue(EXTERNAL_CONTENT)
+
+    await mountApp()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60))
+    })
+    const editor = () =>
+      (window as unknown as { __editor?: { state: { doc: { textContent: string } } } }).__editor!
+    expect(editor().state.doc.textContent).toContain('外部内容')
+
+    disk.mtime = 2000
+    disk.hash = 'h2'
+    mocks.readMarkdownFile.mockResolvedValue(`${EXTERNAL_CONTENT}\n追加内容\n`)
+    await act(async () => {
+      await (window as unknown as { __externalCheck?: () => Promise<void> }).__externalCheck!()
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    })
+
+    expect(editor().state.doc.textContent).toContain('追加内容')
+    expect(mocks.writeMarkdownFile).not.toHaveBeenCalled()
+    expect(document.body.textContent).not.toContain('磁盘上的笔记已被外部修改')
+  })
+
+  it('外部文件有未保存改动时磁盘又变了：弹同一个冲突框，点加载磁盘版本生效', async () => {
+    localStorage.setItem(
+      'mdynote.externalTabs.v1',
+      JSON.stringify({ version: 1, paths: [EXTERNAL_PATH], active: EXTERNAL_PATH }),
+    )
+    disk.mtime = 1000
+    disk.hash = 'h1'
+    mocks.readMarkdownFile.mockResolvedValue(EXTERNAL_CONTENT)
+
+    await mountApp()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60))
+    })
+    const editor = () =>
+      (window as unknown as {
+        __editor?: {
+          commands: { focus: (where: string) => { run: () => void }; insertContent: (text: string) => void }
+          state: { doc: { textContent: string } }
+        }
+      }).__editor!
+    await act(async () => {
+      const instance = editor()
+      instance.commands.focus('end')
+      instance.commands.insertContent('LOCALX')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    expect(editor().state.doc.textContent).toContain('LOCALX')
+
+    disk.mtime = 2000
+    disk.hash = 'h2'
+    mocks.readMarkdownFile.mockResolvedValue(`${EXTERNAL_CONTENT}\n追加内容\n`)
+    await act(async () => {
+      await (window as unknown as { __externalCheck?: () => Promise<void> }).__externalCheck!()
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    })
+
+    const modal = document.querySelector('.ant-modal')
+    expect(modal?.textContent).toContain('磁盘上的笔记已被外部修改')
+    expect(modal?.textContent).toContain('保存我的版本为副本')
+    expect(modal?.textContent).toContain('保存远端版本为副本')
+    expect(modal?.textContent).toContain('加载磁盘版本')
+    expect(modal?.textContent).toContain('用我的版本覆盖')
+    expect(mocks.writeMarkdownFile).not.toHaveBeenCalled()
+    expect(editor().state.doc.textContent).toContain('LOCALX')
+
+    const reload = [...document.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('加载磁盘版本'),
+    )
+    await act(async () => {
+      reload!.click()
+      await new Promise((resolve) => setTimeout(resolve, 80))
+    })
+    expect(editor().state.doc.textContent).toContain('追加内容')
+    expect(editor().state.doc.textContent).not.toContain('LOCALX')
+  })
+
+  it('外部纯文本保存前发现磁盘被外部改过：弹冲突框，可用我的版本覆盖', async () => {
+    const path = 'E:\\notes\\data.json'
+    localStorage.setItem(
+      'mdynote.externalTabs.v1',
+      JSON.stringify({ version: 1, paths: [path], active: path }),
+    )
+    disk.mtime = 1000
+    disk.hash = 'h1'
+    mocks.readMarkdownFile.mockResolvedValue('{"a":1}')
+
+    await mountApp()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60))
+    })
+    const textarea = container!.querySelector<HTMLTextAreaElement>('.plain-textarea')!
+    expect(textarea.value).toBe('{"a":1}')
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!
+      setter.call(textarea, '{"a":2}')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+
+    disk.mtime = 2000
+    disk.hash = 'h2'
+    mocks.readMarkdownFile.mockResolvedValue('{"a":9}')
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 80))
+    })
+
+    expect(document.querySelector('.ant-modal')?.textContent).toContain(
+      '磁盘上的笔记已被外部修改',
+    )
+    expect(mocks.writeMarkdownFile).not.toHaveBeenCalled()
+    expect(textarea.value).toBe('{"a":2}')
+
+    const overwrite = [...document.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('用我的版本覆盖'),
+    )
+    await act(async () => {
+      overwrite!.click()
+      await new Promise((resolve) => setTimeout(resolve, 80))
+    })
+    expect(mocks.writeMarkdownFile).toHaveBeenCalledTimes(1)
+    expect(mocks.writeMarkdownFile.mock.calls[0]).toEqual([path, '{"a":2}'])
+  })
+
+  it('外部文件被外部删除：不提示、自动保存不重建；手动保存才在原路径重建', async () => {
+    localStorage.setItem(
+      'mdynote.externalTabs.v1',
+      JSON.stringify({ version: 1, paths: [EXTERNAL_PATH], active: EXTERNAL_PATH }),
+    )
+    disk.mtime = 1000
+    disk.hash = 'h1'
+    mocks.readMarkdownFile.mockResolvedValue(EXTERNAL_CONTENT)
+
+    await mountApp()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60))
+    })
+
+    // 模拟文件被外部删除
+    disk.mtime = 0
+    disk.hash = ''
+    mocks.readMarkdownFile.mockRejectedValue(new Error('not found'))
+    await act(async () => {
+      await (window as unknown as { __externalCheck?: () => Promise<void> }).__externalCheck!()
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    })
+    // 不提示、不重建
+    expect(document.body.textContent).not.toContain('磁盘上的笔记已被外部修改')
+    expect(mocks.writeMarkdownFile).not.toHaveBeenCalled()
+
+    // 本地编辑后自动保存（900ms 防抖）不应重建
+    await act(async () => {
+      const instance = (
+        window as unknown as {
+          __editor?: {
+            commands: { focus: (where: string) => { run: () => void }; insertContent: (text: string) => void }
+          }
+        }
+      ).__editor!
+      instance.commands.focus('end')
+      instance.commands.insertContent('LOCALZ')
+      await new Promise((resolve) => setTimeout(resolve, 1100))
+    })
+    expect(mocks.writeMarkdownFile).not.toHaveBeenCalled()
+
+    // 手动保存（Ctrl+S）才在原路径重建
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 80))
+    })
+    expect(mocks.writeMarkdownFile).toHaveBeenCalledTimes(1)
+    const [savedPath, savedContent] = mocks.writeMarkdownFile.mock.calls[0]
+    expect(savedPath).toBe(EXTERNAL_PATH)
+    expect(savedContent).toContain('LOCALZ')
+  })
+
   it('opens a dropped Markdown file as a tab', async () => {
     mocks.readMarkdownFile.mockResolvedValue(EXTERNAL_CONTENT)
     await mountApp()
@@ -170,5 +424,36 @@ describe('external Markdown tabs', () => {
 
     expect(container!.querySelector('.tab.active .tab-title')?.textContent).toBe('外部标题')
     expect(mocks.readMarkdownFile).toHaveBeenCalledWith(EXTERNAL_PATH)
+  })
+
+  it('拖入 txt / json 等纯文本按文本打开', async () => {
+    const textPath = 'E:\\notes\\dropped.json'
+    mocks.readMarkdownFile.mockResolvedValue('{"a":1}')
+    await mountApp()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    await act(async () => {
+      drag.handler!({ payload: { type: 'drop', paths: [textPath] } })
+      await new Promise((resolve) => setTimeout(resolve, 30))
+    })
+    expect(container!.querySelector('.tab.active .tab-title')?.textContent).toBe('dropped')
+    expect(container!.querySelector<HTMLTextAreaElement>('.plain-textarea')?.value).toBe(
+      '{"a":1}',
+    )
+  })
+
+  it('拖入不支持的格式给出提示且不打开', async () => {
+    await mountApp()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    await act(async () => {
+      drag.handler!({ payload: { type: 'drop', paths: ['E:\\notes\\photo.png'] } })
+      await new Promise((resolve) => setTimeout(resolve, 300))
+    })
+    // 提示文案由 antd message 渲染（jsdom 下异步），这里断言行为：不读取、不开标签
+    expect(mocks.readMarkdownFile).not.toHaveBeenCalled()
+    expect(container!.querySelectorAll('.tab')).toHaveLength(1)
   })
 })

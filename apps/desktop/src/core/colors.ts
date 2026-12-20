@@ -29,19 +29,23 @@ export const DEFAULT_HIGHLIGHT_PALETTE = [
   '#c5e1ff',
 ]
 
+/**
+ * 字色默认调色板（12 个）：黑/灰/白 + 红橙黄绿青蓝紫 + 粉/棕。
+ * 高亮的那套（DEFAULT_HIGHLIGHT_PALETTE）保持不动。
+ */
 export const DEFAULT_TEXT_PALETTE = [
-  '#1f2329',
-  '#5b564d',
-  '#d42613',
-  '#e74c3c',
-  '#d35400',
-  '#f39c12',
-  '#27ae60',
-  '#16a085',
-  '#822760',
-  '#8e44ad',
-  '#d81b60',
-  '#af9388',
+  '#1f2329', // 黑
+  '#8a8f98', // 灰
+  '#ffffff', // 白
+  '#e5484d', // 红
+  '#f5a623', // 橙
+  '#f2cc0c', // 黄
+  '#30a46c', // 绿
+  '#00b8d9', // 青
+  '#0091ff', // 蓝
+  '#8e4ec6', // 紫
+  '#e93e8e', // 粉
+  '#8b5e3c', // 棕
 ]
 
 /** #rgb / #rrggbb / rgb()/rgba() -> #rrggbb；不认识的返回 null */

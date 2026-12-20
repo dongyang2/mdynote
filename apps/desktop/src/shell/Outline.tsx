@@ -4,6 +4,14 @@ import { Button } from 'antd'
 import { DownOutlined, LeftOutlined, RightOutlined } from '@ant-design/icons'
 import type { Editor } from '@tiptap/core'
 import type { HeadingInfo } from '../editor/editorState'
+import {
+  buildOutlineTree,
+  collectOutlineIds,
+  flattenVisibleOutline,
+  isLegacyPositionKeys,
+  outlineBaseLevel,
+  type OutlineNode,
+} from '../core/outlineTree'
 
 interface OutlineProps {
   editor: Editor
@@ -17,37 +25,6 @@ interface OutlineProps {
   collapsedKeys?: string[]
   defaultCollapsed: boolean
   onCollapsedChange: (keys: string[]) => void
-}
-
-interface OutlineNode extends HeadingInfo {
-  id: string
-  children: OutlineNode[]
-}
-
-function buildOutlineTree(headings: HeadingInfo[]): OutlineNode[] {
-  const roots: OutlineNode[] = []
-  const stack: OutlineNode[] = []
-  // id 不能再用 pos：标题上方输入会让所有 pos 平移，行会被整体卸载重建。
-  // 用「层级 + 文字 + 重名序号」作稳定 id，pos 只负责跳转。
-  const seen = new Map<string, number>()
-
-  for (const heading of headings) {
-    const base = `h${heading.level}-${heading.text}`
-    const duplicate = seen.get(base) ?? 0
-    seen.set(base, duplicate + 1)
-    const node: OutlineNode = {
-      ...heading,
-      id: duplicate === 0 ? base : `${base}~${duplicate}`,
-      children: [],
-    }
-    while (stack.length > 0 && stack[stack.length - 1].level >= heading.level) {
-      stack.pop()
-    }
-    if (stack.length === 0) roots.push(node)
-    else stack[stack.length - 1].children.push(node)
-    stack.push(node)
-  }
-  return roots
 }
 
 interface OutlineRowProps {
@@ -113,32 +90,11 @@ export function Outline({
 }: OutlineProps) {
   const bodyRef = useRef<HTMLDivElement>(null)
   const tree = useMemo(() => buildOutlineTree(headings), [headings])
-  // 以当前笔记实际出现的最高级标题作为缩进基准：
-  // 只有 H4 的笔记，H4 从 0 缩进开始，H5/H6 再依次增加。
-  const baseLevel = useMemo(
-    () => (headings.length > 0 ? Math.min(...headings.map((heading) => heading.level)) : 1),
-    [headings],
-  )
-  const { allIds, posToId } = useMemo(() => {
-    const ids: string[] = []
-    const positions = new Map<number, string>()
-    const visit = (nodes: OutlineNode[]) => {
-      for (const node of nodes) {
-        ids.push(node.id)
-        positions.set(node.pos, node.id)
-        visit(node.children)
-      }
-    }
-    visit(tree)
-    return { allIds: ids, posToId: positions }
-  }, [tree])
+  const baseLevel = useMemo(() => outlineBaseLevel(headings), [headings])
+  const { ids: allIds, posToId } = useMemo(() => collectOutlineIds(tree), [tree])
 
   const idSet = useMemo(() => new Set(allIds), [allIds])
-  // 旧版 ui-state 存的是标题的 pos（纯数字）；升级后按“没有记录”迁移一次。
-  const legacyPositionKeys =
-    collapsedKeys !== undefined &&
-    collapsedKeys.length > 0 &&
-    collapsedKeys.every((key) => /^\d+$/.test(key))
+  const legacyPositionKeys = isLegacyPositionKeys(collapsedKeys)
   const hasUsableRecord = collapsedKeys !== undefined && !legacyPositionKeys
   const effectiveCollapsed = useMemo(() => {
     const source = hasUsableRecord
@@ -169,17 +125,10 @@ export function Outline({
     onCollapsedChange,
   ])
 
-  const rows = useMemo(() => {
-    const result: OutlineNode[] = []
-    const visit = (nodes: OutlineNode[]) => {
-      for (const node of nodes) {
-        result.push(node)
-        if (!collapsedSet.has(node.id)) visit(node.children)
-      }
-    }
-    visit(tree)
-    return result
-  }, [tree, collapsedSet])
+  const rows = useMemo(
+    () => flattenVisibleOutline(tree, collapsedSet),
+    [tree, collapsedSet],
+  )
 
   // 只在高亮章节真的换了才滚动；行位置平移不再触发，避免大纲栏乱跳。
   useEffect(() => {

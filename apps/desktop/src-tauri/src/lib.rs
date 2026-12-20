@@ -1,15 +1,737 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
   fs,
   path::{Component, Path, PathBuf},
   time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 mod image_index;
+
+#[cfg(target_os = "windows")]
+mod file_watch;
+
+#[cfg(target_os = "windows")]
+fn suppress_file_watch() {
+  file_watch::suppress_for(std::time::Duration::from_millis(2500));
+}
+
+#[cfg(not(target_os = "windows"))]
+fn suppress_file_watch() {}
+
+
+/// Android 存储适配层。
+///
+/// 桌面端笔记区是一个绝对路径，Android 上没有这个概念：用户通过 SAF 选择一个目录，
+/// 拿到的是 content:// URI，只能经 ContentResolver 访问。这里把「一个 URI」当作笔记区根，
+/// 内部再用相对路径递归展开，使前端的 root + 相对路径模型保持不变。
+#[cfg(target_os = "android")]
+mod android {
+  use super::*;
+  use std::io::Read;
+  use tauri_plugin_android_fs::{AndroidFsExt, Entry, FsUri};
+
+  /// 前端存的是 FsUri 的 JSON（含 document_top_tree_uri），只有这样才能在
+  /// App 重启后仍然对整棵树保有权限；纯 URI 字符串会丢掉这层信息。
+  pub fn root(value: &str) -> FsUri {
+    FsUri::from_json_str(value).unwrap_or_else(|_| FsUri::from_uri(value.to_string()))
+  }
+
+  pub fn encode(uri: &FsUri) -> String {
+    uri.to_json_string()
+      .unwrap_or_else(|_| uri.uri.clone())
+  }
+
+  /// 弹系统目录选择器，并把授权持久化（重启后仍可读写）。
+  pub fn pick_dir(app: &tauri::AppHandle) -> Result<Option<String>, String> {
+    let api = app.android_fs_async();
+    let picked = tauri::async_runtime::block_on(async {
+      let picked = api
+        .picker()
+        .pick_dir(None, false)
+        .await
+        .map_err(|error| format!("打开目录选择器失败：{error}"))?;
+      if let Some(uri) = &picked {
+        api
+          .picker()
+          .persist_uri_permission(uri)
+          .await
+          .map_err(|error| format!("保存目录授权失败：{error}"))?;
+      }
+      Ok::<_, String>(picked)
+    })?;
+    Ok(picked.as_ref().map(encode))
+  }
+
+  fn join(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+      name.to_string()
+    } else {
+      format!("{prefix}/{name}")
+    }
+  }
+
+  fn is_note_name(name: &str) -> bool {
+    match name.rsplit_once('.') {
+      Some((_, ext)) => matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "markdown" | "txt"
+      ),
+      None => false,
+    }
+  }
+
+  fn is_markdown_name(name: &str) -> bool {
+    match name.rsplit_once('.') {
+      Some((_, ext)) => matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown"),
+      None => false,
+    }
+  }
+
+  /// 只读文件开头，足够解析 frontmatter；整篇读进来在 SAF 上太贵。
+  fn read_head(app: &tauri::AppHandle, uri: &FsUri, limit: usize) -> Option<String> {
+    let api = app.android_fs_async();
+    let mut file = tauri::async_runtime::block_on(api.open_file_readable(uri)).ok()?;
+    let mut buffer = vec![0u8; limit];
+    let read = file.read(&mut buffer).ok()?;
+    buffer.truncate(read);
+    Some(String::from_utf8_lossy(&buffer).into_owned())
+  }
+
+  /// 文件夹的稳定 id：桌面端写在 `.mdynote-id` 文件里，安卓也要读，
+  /// 否则外部改名/移动时算不出「旧路径→新路径」，图片索引对不上。
+  fn read_folder_id(app: &tauri::AppHandle, dir: &FsUri) -> Option<String> {
+    let api = app.android_fs_async();
+    let file = tauri::async_runtime::block_on(api.resolve_file_uri(dir, ".mdynote-id")).ok()?;
+    let bytes = tauri::async_runtime::block_on(api.read(&file)).ok()?;
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    if text.is_empty() {
+      None
+    } else {
+      Some(text)
+    }
+  }
+
+  fn frontmatter_field(text: &str, key: &str) -> Option<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let rest = text.strip_prefix("---")?;
+    let end = rest.find("\n---")?;
+    for line in rest[..end].lines() {
+      if let Some(value) = line.strip_prefix(key) {
+        let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+        if !value.is_empty() {
+          return Some(value.to_string());
+        }
+      }
+    }
+    None
+  }
+
+  fn walk(
+    app: &tauri::AppHandle,
+    dir: &FsUri,
+    prefix: &str,
+    entries: &mut Vec<NotebookEntry>,
+  ) -> Result<(), String> {
+    let api = app.android_fs_async();
+    let children = tauri::async_runtime::block_on(api.read_dir(dir))
+      .map_err(|error| format!("读取目录失败：{error}"))?;
+
+    for child in children {
+      match child {
+        Entry::Dir { uri, name, .. } => {
+          // 与桌面端 walk 保持一致的过滤规则
+          if name.starts_with('.') || name == "node_modules" || name == "target" {
+            continue;
+          }
+          let path = join(prefix, &name);
+          entries.push(NotebookEntry {
+            path: path.clone(),
+            name: name.clone(),
+            title: name,
+            kind: "folder".into(),
+            id: read_folder_id(app, &uri),
+            created: 0,
+            modified: 0,
+          });
+          walk(app, &uri, &path, entries)?;
+        }
+        Entry::File { uri, name, .. } => {
+          if name.starts_with('.') {
+            continue;
+          }
+          let is_note = is_note_name(&name);
+          // frontmatter 只读一次：原先 title 和 id 各读一次头部，
+          // 每个 .md 就多一次 SAF 打开——304 篇时这是实打实的两倍耗时。
+          // 8KB 也降到 1KB，frontmatter 通常在头 300 字节内。
+          let head = if is_note && is_markdown_name(&name) {
+            read_head(app, &uri, 1024)
+          } else {
+            None
+          };
+          let title = if is_note && is_markdown_name(&name) {
+            head.clone()
+              .and_then(|text| frontmatter_field(&text, "title:"))
+              .unwrap_or_else(|| {
+                name.rsplit_once('.').map(|(stem, _)| stem.to_string()).unwrap_or_else(|| name.clone())
+              })
+          } else {
+            name.clone()
+          };
+          let id = if is_note && is_markdown_name(&name) {
+            head.and_then(|text| frontmatter_field(&text, "id:"))
+          } else {
+            None
+          };
+          entries.push(NotebookEntry {
+            path: join(prefix, &name),
+            name,
+            title,
+            kind: if is_note { "note".into() } else { "file".into() },
+            id,
+            created: 0,
+            modified: 0,
+          });
+        }
+      }
+    }
+    Ok(())
+  }
+
+
+  // ---- 单个文件读写 ----
+
+  pub fn resolve(app: &tauri::AppHandle, root_value: &str, rel: &str) -> Result<FsUri, String> {
+    if rel.contains("..") {
+      return Err("路径不能包含 ..".into());
+    }
+    let dir = root(root_value);
+    let api = app.android_fs_async();
+    tauri::async_runtime::block_on(api.resolve_file_uri(&dir, rel))
+      .map_err(|error| format!("路径无效：{error}"))
+  }
+
+  /// 解析目录。注意 `resolve_file_uri` 只接受文件路径，传目录会报 "not a file"。
+  pub fn resolve_dir(
+    app: &tauri::AppHandle,
+    root_value: &str,
+    rel: &str,
+  ) -> Result<FsUri, String> {
+    if rel.contains("..") {
+      return Err("路径不能包含 ..".into());
+    }
+    let dir = root(root_value);
+    let api = app.android_fs_async();
+    tauri::async_runtime::block_on(api.resolve_dir_uri(&dir, rel))
+      .map_err(|error| format!("目录无效：{error}"))
+  }
+
+  pub fn read_text(app: &tauri::AppHandle, root_value: &str, rel: &str) -> Result<String, String> {
+    let uri = resolve(app, root_value, rel)?;
+    let api = app.android_fs_async();
+    tauri::async_runtime::block_on(api.read_to_string(&uri))
+      .map_err(|error| format!("读取失败：{error}"))
+  }
+
+  pub fn read_bytes(app: &tauri::AppHandle, root_value: &str, rel: &str) -> Result<Vec<u8>, String> {
+    let uri = resolve(app, root_value, rel)?;
+    let api = app.android_fs_async();
+    tauri::async_runtime::block_on(api.read(&uri)).map_err(|error| format!("读取失败：{error}"))
+  }
+
+  pub fn write_text(
+    app: &tauri::AppHandle,
+    root_value: &str,
+    rel: &str,
+    content: &str,
+  ) -> Result<(), String> {
+    if rel.contains("..") {
+      return Err("路径不能包含 ..".into());
+    }
+    let dir = root(root_value);
+    let api = app.android_fs_async();
+
+    // 先按相对路径解析；解析不到说明文件还不存在，走新建分支。
+    let target = tauri::async_runtime::block_on(api.resolve_file_uri(&dir, rel));
+    let uri = match target {
+      Ok(uri) => uri,
+      Err(_) => tauri::async_runtime::block_on(api.create_new_file(&dir, rel, None))
+        .map_err(|error| format!("新建文件失败：{error}"))?,
+    };
+    tauri::async_runtime::block_on(api.write(&uri, content.as_bytes()))
+      .map_err(|error| format!("保存失败：{error}"))
+  }
+
+  /// 写二进制内容（图片）。write_text 只能写字符串，图片要走这条。
+  pub fn write_bytes(
+    app: &tauri::AppHandle,
+    root_value: &str,
+    rel: &str,
+    bytes: &[u8],
+    mime: &str,
+  ) -> Result<(), String> {
+    if rel.contains("..") {
+      return Err("路径不能包含 ..".into());
+    }
+    let dir = root(root_value);
+    let api = app.android_fs_async();
+    let target = tauri::async_runtime::block_on(api.resolve_file_uri(&dir, rel));
+    let uri = match target {
+      Ok(uri) => uri,
+      Err(_) => tauri::async_runtime::block_on(api.create_new_file(&dir, rel, Some(mime)))
+        .map_err(|error| format!("新建图片文件失败：{error}"))?,
+    };
+    tauri::async_runtime::block_on(api.write(&uri, bytes))
+      .map_err(|error| format!("写入图片失败：{error}"))
+  }
+
+  /// 弹系统图片选择器，返回选中的 content:// URI（取消返回 None）。
+  pub fn pick_image(app: &tauri::AppHandle) -> Result<Option<String>, String> {
+    let api = app.android_fs_async();
+    let picked = tauri::async_runtime::block_on(api.picker().pick_file(None, &["image/*"], false))
+      .map_err(|error| format!("打开图片选择器失败：{error}"))?;
+    Ok(picked.map(|uri| uri.uri))
+  }
+
+  /// 读取任意 content:// URI 的字节和显示名。
+  pub fn read_uri(app: &tauri::AppHandle, uri_value: &str) -> Result<(Vec<u8>, String), String> {
+    let api = app.android_fs_async();
+    let uri = FsUri::from_uri(uri_value.to_string());
+    let bytes = tauri::async_runtime::block_on(api.read(&uri))
+      .map_err(|error| format!("读取图片失败：{error}"))?;
+    let name = tauri::async_runtime::block_on(api.get_name(&uri)).unwrap_or_default();
+    Ok((bytes, name))
+  }
+
+  /// 修改时间。用 open_file_readable 拿到的 std::fs::File 上取 metadata，
+  /// 比解析 Entry 更省事，也不受 file provider 元数据能力差异影响。
+  pub fn modified(app: &tauri::AppHandle, root_value: &str, rel: &str) -> Result<u64, String> {
+    let uri = resolve(app, root_value, rel)?;
+    let api = app.android_fs_async();
+    let file = tauri::async_runtime::block_on(api.open_file_readable(&uri))
+      .map_err(|error| format!("读取文件信息失败：{error}"))?;
+    let metadata = file
+      .metadata()
+      .map_err(|error| format!("读取文件信息失败：{error}"))?;
+    Ok(millis(metadata.modified()))
+  }
+
+  pub fn hash(app: &tauri::AppHandle, root_value: &str, rel: &str) -> Result<String, String> {
+    let bytes = read_bytes(app, root_value, rel)?;
+    // 与桌面端一致：先统一行尾，避免 CRLF/LF 差异被当成内容冲突
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+      if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+        index += 1;
+        continue;
+      }
+      normalized.push(bytes[index]);
+      index += 1;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(&normalized);
+    Ok(format!("{:x}", hasher.finalize()))
+  }
+
+  pub fn list_workspace_files(
+    app: &tauri::AppHandle,
+    root_value: &str,
+    dir: &str,
+  ) -> Result<Vec<String>, String> {
+    let dir_uri = if dir.is_empty() {
+      root(root_value)
+    } else {
+      resolve_dir(app, root_value, dir)?
+    };
+    let api = app.android_fs_async();
+    let children = match tauri::async_runtime::block_on(api.read_dir(&dir_uri)) {
+      Ok(children) => children,
+      // 目录不存在时与桌面端一致：返回空列表而不是报错
+      Err(_) => return Ok(Vec::new()),
+    };
+    let mut names: Vec<String> = children
+      .into_iter()
+      .filter_map(|child| match child {
+        Entry::File { name, .. } => {
+          if name.to_lowercase().ends_with(".md") {
+            Some(name)
+          } else {
+            None
+          }
+        }
+        Entry::Dir { .. } => None,
+      })
+      .collect();
+    names.sort_by(|left, right| left.to_lowercase().cmp(&right.to_lowercase()));
+    Ok(names)
+  }
+
+  fn entry_of(
+    app: &tauri::AppHandle,
+    root_value: &str,
+    rel: &str,
+    kind: &str,
+  ) -> NotebookEntry {
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
+    let is_note = kind == "note";
+    let title = if is_note {
+      read_note_head(app, root_value, rel)
+        .and_then(|text| frontmatter_field(&text, "title:"))
+        .unwrap_or_else(|| {
+          name
+            .rsplit_once('.')
+            .map(|(stem, _)| stem.to_string())
+            .unwrap_or_else(|| name.clone())
+        })
+    } else {
+      name.clone()
+    };
+    NotebookEntry {
+      path: rel.to_string(),
+      name,
+      title,
+      kind: kind.to_string(),
+      id: if is_note {
+        read_note_head(app, root_value, rel).and_then(|text| frontmatter_field(&text, "id:"))
+      } else {
+        None
+      },
+      created: 0,
+      modified: 0,
+    }
+  }
+
+  fn read_note_head(app: &tauri::AppHandle, root_value: &str, rel: &str) -> Option<String> {
+    let uri = resolve(app, root_value, rel).ok()?;
+    read_head(app, &uri, 8192)
+  }
+
+  pub fn create_note(
+    app: &tauri::AppHandle,
+    root_value: &str,
+    parent: &str,
+    name: &str,
+  ) -> Result<NotebookEntry, String> {
+    let mut filename = name.trim().to_string();
+    if !is_note_name(&filename) {
+      filename.push_str(".md");
+    }
+    let rel = join(parent, &filename);
+    let dir = root(root_value);
+    let api = app.android_fs_async();
+    tauri::async_runtime::block_on(api.create_new_file(&dir, &rel, Some("text/markdown")))
+      .map_err(|error| format!("新建笔记失败：{error}"))?;
+    Ok(entry_of(app, root_value, &rel, "note"))
+  }
+
+  pub fn create_folder(
+    app: &tauri::AppHandle,
+    root_value: &str,
+    parent: &str,
+    name: &str,
+  ) -> Result<NotebookEntry, String> {
+    let rel = join(parent, name.trim());
+    let dir = root(root_value);
+    let api = app.android_fs_async();
+    tauri::async_runtime::block_on(api.create_dir_all(&dir, &rel))
+      .map_err(|error| format!("新建文件夹失败：{error}"))?;
+    Ok(entry_of(app, root_value, &rel, "folder"))
+  }
+
+
+  pub fn rename(
+    app: &tauri::AppHandle,
+    root_value: &str,
+    rel: &str,
+    name: &str,
+  ) -> Result<NotebookEntry, String> {
+    let uri = resolve(app, root_value, rel)?;
+    let api = app.android_fs_async();
+    let is_dir = matches!(
+      tauri::async_runtime::block_on(api.get_type(&uri)),
+      Ok(tauri_plugin_android_fs::EntryType::Dir)
+    );
+
+    let mut target = name.trim().to_string();
+    // 与桌面端一致：没写扩展名时沿用原扩展名
+    if !is_dir && !target.contains('.') {
+      if let Some((_, extension)) = rel.rsplit_once('.') {
+        target.push('.');
+        target.push_str(extension);
+      }
+    }
+
+    tauri::async_runtime::block_on(api.rename(&uri, &target))
+      .map_err(|error| format!("重命名失败：{error}"))?;
+
+    let parent = rel.rsplit_once('/').map(|(head, _)| head).unwrap_or("");
+    let new_rel = join(parent, &target);
+    let kind = if is_dir {
+      "folder"
+    } else if is_note_name(&target) {
+      "note"
+    } else {
+      "file"
+    };
+    Ok(entry_of(app, root_value, &new_rel, kind))
+  }
+
+
+  /// 把笔记移动到另一个文件夹。
+  ///
+  /// SAF 的 rename 只能在同一父目录内改名，跨目录没有对应的原子操作，
+  /// 所以这里是「读 → 在目标目录新建并写 → 删源」。顺序保证任何一步失败都不会丢内容：
+  /// 先读出字节，写成功之后才删源文件。
+  pub fn move_note(
+    app: &tauri::AppHandle,
+    root_value: &str,
+    rel: &str,
+    target_folder: &str,
+  ) -> Result<MovedNote, String> {
+    let name = rel.rsplit('/').next().ok_or("路径没有文件名")?.to_string();
+    let new_rel = join(target_folder, &name);
+    if new_rel == rel {
+      return Ok(MovedNote {
+        entry: entry_of(app, root_value, rel, "note"),
+        links: Vec::new(),
+      });
+    }
+
+    let bytes = read_bytes(app, root_value, rel)?;
+    let target_dir = if target_folder.is_empty() {
+      root(root_value)
+    } else {
+      resolve_dir(app, root_value, target_folder)?
+    };
+
+    let api = app.android_fs_async();
+    let created = tauri::async_runtime::block_on(api.create_new_file(&target_dir, &name, None))
+      .map_err(|error| format!("移动失败：{error}"))?;
+    if let Err(error) = tauri::async_runtime::block_on(api.write(&created, &bytes)) {
+      // 写失败就把刚建的空文件删掉，避免留下半个文件
+      let _ = tauri::async_runtime::block_on(api.remove_file(&created));
+      return Err(format!("移动失败：{error}"));
+    }
+
+    // 换了目录，笔记里的图片相对链接要跟着改
+    let mut links: Vec<MovedNoteLink> = Vec::new();
+    if is_markdown_name(&name) {
+      let mut text = String::from_utf8_lossy(&bytes).into_owned();
+      for src in markdown_image_sources(&text) {
+        if links.iter().any(|link| link.old == src) {
+          continue;
+        }
+        let Ok(workspace) = workspace_image_path(rel, &src) else {
+          continue;
+        };
+        let Ok(new_link) = image_relative_path(&new_rel, &workspace) else {
+          continue;
+        };
+        links.push(MovedNoteLink {
+          old: src,
+          new: new_link,
+          workspace,
+        });
+      }
+
+      // 长链接先替换，避免 `a.png` 把 `a.png2` 这类前缀改坏
+      let mut ordered: Vec<&MovedNoteLink> =
+        links.iter().filter(|link| link.old != link.new).collect();
+      ordered.sort_by(|left, right| right.old.len().cmp(&left.old.len()));
+      let mut replaced = false;
+      for link in ordered {
+        if text.contains(&link.old) {
+          text = text.replace(&link.old, &link.new);
+          replaced = true;
+        }
+      }
+      if replaced {
+        if let Err(error) = write_text(app, root_value, &new_rel, &text) {
+          let _ = tauri::async_runtime::block_on(api.remove_file(&created));
+          return Err(format!("移动后更新图片链接失败：{error}"));
+        }
+      }
+    }
+
+    let source = resolve(app, root_value, rel)?;
+    tauri::async_runtime::block_on(api.remove_file(&source))
+      .map_err(|error| format!("移动后删除原文件失败：{error}"))?;
+
+    Ok(MovedNote {
+      entry: entry_of(app, root_value, &new_rel, "note"),
+      links,
+    })
+  }
+
+  /// 递归收集目录下的所有文件（相对 source 的路径, 字节）。
+  fn collect_files(
+    app: &tauri::AppHandle,
+    dir: &FsUri,
+    prefix: &str,
+    files: &mut Vec<(String, Vec<u8>)>,
+  ) -> Result<(), String> {
+    let api = app.android_fs_async();
+    let children = tauri::async_runtime::block_on(api.read_dir(dir))
+      .map_err(|error| format!("读取目录失败：{error}"))?;
+    for child in children {
+      match child {
+        Entry::Dir { uri, name, .. } => {
+          collect_files(app, &uri, &join(prefix, &name), files)?;
+        }
+        Entry::File { uri, name, .. } => {
+          let bytes = tauri::async_runtime::block_on(api.read(&uri))
+            .map_err(|error| format!("读取文件失败：{error}"))?;
+          files.push((join(prefix, &name), bytes));
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// 写字节到相对路径（文件不存在就新建）。mime 传 None：插件按文件名推断，
+  /// 避免 `application/octet-stream` 之类把扩展名改掉。
+  fn write_bytes_auto(
+    app: &tauri::AppHandle,
+    root_value: &str,
+    rel: &str,
+    bytes: &[u8],
+  ) -> Result<(), String> {
+    if rel.contains("..") {
+      return Err("路径不能包含 ..".into());
+    }
+    let dir = root(root_value);
+    let api = app.android_fs_async();
+    let target = tauri::async_runtime::block_on(api.resolve_file_uri(&dir, rel));
+    let uri = match target {
+      Ok(uri) => uri,
+      Err(_) => tauri::async_runtime::block_on(api.create_new_file(&dir, rel, None))
+        .map_err(|error| format!("新建文件失败：{error}"))?,
+    };
+    tauri::async_runtime::block_on(api.write(&uri, bytes))
+      .map_err(|error| format!("写入文件失败：{error}"))
+  }
+
+  /// 把文件夹移动到另一个文件夹：SAF 没有跨目录 rename，递归读 → 写 → 删源。
+  /// 移动后按新目录重写里面 Markdown 笔记的图片链接（和桌面端 move_folder 同一套语义）。
+  pub fn move_folder(
+    app: &tauri::AppHandle,
+    root_value: &str,
+    rel: &str,
+    target_folder: &str,
+  ) -> Result<MovedFolder, String> {
+    let name = rel.rsplit('/').next().ok_or("文件夹没有名称")?.to_string();
+    let new_rel = join(target_folder, &name);
+    if new_rel == rel {
+      return Ok(MovedFolder {
+        entry: entry_of(app, root_value, rel, "folder"),
+        notes: Vec::new(),
+      });
+    }
+    if target_folder == rel || target_folder.starts_with(&format!("{rel}/")) {
+      return Err("不能把文件夹移动到它自己或子文件夹里".into());
+    }
+    let target_parent = if target_folder.is_empty() {
+      root(root_value)
+    } else {
+      resolve_dir(app, root_value, target_folder)?
+    };
+    let api = app.android_fs_async();
+    if tauri::async_runtime::block_on(api.resolve_dir_uri(&target_parent, &name)).is_ok() {
+      return Err("目标文件夹已有同名文件夹".into());
+    }
+    let source_uri = resolve_dir(app, root_value, rel)?;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    collect_files(app, &source_uri, "", &mut files)?;
+
+    let mut notes: Vec<MovedFolderNote> = Vec::new();
+    for (inner, bytes) in &files {
+      let old_note = join(rel, inner);
+      let new_note = join(&new_rel, inner);
+      let mut data = bytes.clone();
+      let mut links: Vec<MovedNoteLink> = Vec::new();
+      if is_markdown_name(inner.rsplit('/').next().unwrap_or(inner)) {
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        for src in markdown_image_sources(&text) {
+          if links.iter().any(|link| link.old == src) {
+            continue;
+          }
+          let Ok(workspace) = workspace_image_path(&old_note, &src) else {
+            continue;
+          };
+          let Ok(new_link) = image_relative_path(&new_note, &workspace) else {
+            continue;
+          };
+          links.push(MovedNoteLink {
+            old: src,
+            new: new_link,
+            workspace,
+          });
+        }
+        let mut ordered: Vec<&MovedNoteLink> =
+          links.iter().filter(|link| link.old != link.new).collect();
+        ordered.sort_by(|left, right| right.old.len().cmp(&left.old.len()));
+        let mut replaced = false;
+        for link in ordered {
+          if text.contains(&link.old) {
+            text = text.replace(&link.old, &link.new);
+            replaced = true;
+          }
+        }
+        if replaced {
+          data = text.into_bytes();
+        }
+        if let Err(error) = write_bytes_auto(app, root_value, &new_note, &data) {
+          return Err(format!("移动文件夹失败：{error}"));
+        }
+        notes.push(MovedFolderNote {
+          old_path: old_note,
+          new_path: new_note,
+          links,
+        });
+      } else if let Err(error) = write_bytes_auto(app, root_value, &new_note, &data) {
+        return Err(format!("移动文件夹失败：{error}"));
+      }
+    }
+
+    tauri::async_runtime::block_on(api.remove_dir_all(&source_uri))
+      .map_err(|error| format!("移动后删除原文件夹失败：{error}"))?;
+
+    Ok(MovedFolder {
+      entry: entry_of(app, root_value, &new_rel, "folder"),
+      notes,
+    })
+  }
+
+  pub fn remove(app: &tauri::AppHandle, root_value: &str, rel: &str) -> Result<(), String> {
+    let api = app.android_fs_async();
+    // 目录要用 resolve_dir 解析：resolve（resolve_file_uri）只认文件，传目录会报 not a file。
+    if let Ok(dir) = resolve_dir(app, root_value, rel) {
+      return tauri::async_runtime::block_on(api.remove_dir_all(&dir))
+        .map_err(|error| format!("删除失败：{error}"));
+    }
+    let uri = resolve(app, root_value, rel)?;
+    tauri::async_runtime::block_on(api.remove_file(&uri))
+      .map_err(|error| format!("删除失败：{error}"))
+  }
+
+
+  pub fn notebook(app: &tauri::AppHandle, root_value: &str) -> Result<NotebookData, String> {
+    let dir = root(root_value);
+    let api = app.android_fs_async();
+    let name = tauri::async_runtime::block_on(api.get_name(&dir)).unwrap_or_else(|_| "笔记区".into());
+    let mut entries = Vec::new();
+    walk(app, &dir, "", &mut entries)?;
+    Ok(NotebookData {
+      root: encode(&dir),
+      name,
+      entries,
+    })
+  }
+}
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -34,7 +756,7 @@ struct NotebookData {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct OpenedMarkdownFile {
+struct OpenedTextFile {
   /// 绝对路径。前端只把它当独立文件，不写进笔记区索引/元数据。
   path: String,
   name: String,
@@ -130,6 +852,34 @@ fn is_markdown_file(path: &Path) -> bool {
     .and_then(|value| value.to_str())
     .map(|value| matches!(value.to_ascii_lowercase().as_str(), "md" | "markdown"))
     .unwrap_or(false)
+}
+
+/// 常见纯文本扩展名：客户端按纯文本打开，不当作 Markdown 解析。
+const PLAIN_TEXT_EXTENSIONS: &[&str] = &[
+  "txt", "text", "log", "json", "jsonc", "json5", "xml", "xsd", "xsl", "svg", "yaml", "yml",
+  "toml", "ini", "cfg", "conf", "properties", "env", "csv", "tsv", "html", "htm", "xhtml",
+  "css", "scss", "less", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "java", "kt", "c",
+  "h", "cc", "cpp", "cxx", "hpp", "cs", "go", "rs", "rb", "php", "pl", "lua", "r", "sql",
+  "sh", "bash", "zsh", "fish", "bat", "cmd", "ps1", "tex", "sty", "cls", "bib", "rst", "adoc",
+  "org", "diff", "patch", "srt", "vtt", "ics", "proto", "graphql", "gql", "vue", "svelte",
+  "astro", "swift", "dart", "scala", "groovy", "gradle", "mk", "cmake", "m", "mm",
+];
+
+fn is_plain_text_file(path: &Path) -> bool {
+  path
+    .extension()
+    .and_then(|value| value.to_str())
+    .map(|value| {
+      PLAIN_TEXT_EXTENSIONS
+        .iter()
+        .any(|extension| value.eq_ignore_ascii_case(extension))
+    })
+    .unwrap_or(false)
+}
+
+/// Markdown 或受支持的纯文本文件。
+fn is_text_file(path: &Path) -> bool {
+  is_markdown_file(path) || is_plain_text_file(path)
 }
 
 fn frontmatter_title(path: &Path) -> Option<String> {
@@ -860,36 +1610,105 @@ fn allow_notebook_assets(app: &tauri::AppHandle, root: &Path) {
   }
 }
 
+/// 文件/目录选择器。
+///
+/// 桌面端用 rfd 的原生对话框；Android 没有这套 API，走的是 SAF 目录授权
+/// （后续用 tauri-plugin-android-fs 接），这里先返回 None，
+/// 保证编辑器部分能先跑起来。
+mod dialog {
+  use std::path::PathBuf;
+
+  #[cfg(not(target_os = "android"))]
+  pub fn folder(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title(title).pick_folder()
+  }
+
+  #[cfg(target_os = "android")]
+  #[allow(dead_code)]
+  pub fn folder(_title: &str) -> Option<PathBuf> {
+    None
+  }
+
+  #[cfg(not(target_os = "android"))]
+  pub fn file(title: &str, filter_name: &str, extensions: &[&str]) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+      .set_title(title)
+      .add_filter(filter_name, extensions)
+      .pick_file()
+  }
+
+  /// 多个过滤器的打开对话框；第一个过滤器是默认选中的。
+  #[cfg(not(target_os = "android"))]
+  pub fn file_with_filters(title: &str, filters: &[(&str, &[&str])]) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    for (name, extensions) in filters {
+      dialog = dialog.add_filter(*name, *extensions);
+    }
+    dialog.pick_file()
+  }
+
+  #[cfg(target_os = "android")]
+  pub fn file(_title: &str, _filter_name: &str, _extensions: &[&str]) -> Option<PathBuf> {
+    None
+  }
+
+  /// 安卓没有「独立文件模式」的对话框；桌面的 open_text_file 会调用它，
+  /// 这里给个空垫片让两个平台都能编译。
+  #[cfg(target_os = "android")]
+  #[allow(dead_code)]
+  pub fn file_with_filters(_title: &str, _filters: &[(&str, &[&str])]) -> Option<PathBuf> {
+    None
+  }
+}
+
 #[tauri::command]
-fn pick_folder() -> Option<String> {
-  rfd::FileDialog::new()
-    .set_title("选择笔记区")
-    .pick_folder()
-    .map(|path| path.to_string_lossy().to_string())
+fn pick_folder(app: tauri::AppHandle) -> Option<String> {
+  #[cfg(target_os = "android")]
+  {
+    // SAF 目录选择器；用户取消或失败都返回 None
+    return android::pick_dir(&app).ok().flatten();
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    dialog::folder("选择笔记区").map(|path| path.to_string_lossy().to_string())
+  }
 }
 
 #[tauri::command]
 fn open_notebook(app: tauri::AppHandle) -> Result<Option<NotebookData>, String> {
-  let Some(folder) = rfd::FileDialog::new()
-    .set_title("打开笔记区")
-    .pick_folder()
-  else {
-    return Ok(None);
-  };
-  let data = notebook_data(&folder)?;
-  allow_notebook_assets(&app, Path::new(&data.root));
-  Ok(Some(data))
+  #[cfg(target_os = "android")]
+  {
+    let Some(picked) = android::pick_dir(&app)? else {
+      return Ok(None);
+    };
+    // Android 走 SAF，没有 asset 协议的路径 scope 可加
+    return android::notebook(&app, &picked).map(Some);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let Some(folder) = dialog::folder("打开笔记区")
+    else {
+      return Ok(None);
+    };
+    let data = notebook_data(&folder)?;
+    allow_notebook_assets(&app, Path::new(&data.root));
+    Ok(Some(data))
+  }
 }
 
 /// 打开单个 Markdown 文件（独立文件模式）。
 /// 不扫描目录、不写 meta/image 索引，点取消返回 None。
 #[tauri::command]
-fn open_markdown_file(app: tauri::AppHandle) -> Result<Option<OpenedMarkdownFile>, String> {
-  let Some(file) = rfd::FileDialog::new()
-    .set_title("打开 Markdown 文件")
-    .add_filter("Markdown", &["md", "markdown"])
-    .pick_file()
-  else {
+fn open_text_file(app: tauri::AppHandle) -> Result<Option<OpenedTextFile>, String> {
+  // 默认过滤器只列 Markdown 和 txt；其他纯文本（json/xml/yaml…）通过「所有文件」
+  // 选中，或直接拖进窗口。Windows 对话框会固定显示「名字 (扩展名列表)」，
+  // 所以不再单列「常见纯文本」那一项，避免下拉框里出现一长串扩展名。
+  let filters: Vec<(&str, &[&str])> = vec![
+    ("Markdown 与文本", &["md", "markdown", "txt"]),
+    ("所有文件", &["*"]),
+  ];
+  let Some(file) = dialog::file_with_filters("打开文件", &filters) else {
     return Ok(None);
   };
   let content = read_markdown_file_at(&file)?;
@@ -905,7 +1724,7 @@ fn open_markdown_file(app: tauri::AppHandle) -> Result<Option<OpenedMarkdownFile
     .and_then(|value| value.to_str())
     .unwrap_or_default()
     .to_string();
-  Ok(Some(OpenedMarkdownFile {
+  Ok(Some(OpenedTextFile {
     path: file.to_string_lossy().to_string(),
     name,
     content,
@@ -913,29 +1732,90 @@ fn open_markdown_file(app: tauri::AppHandle) -> Result<Option<OpenedMarkdownFile
 }
 
 fn read_markdown_file_at(path: &Path) -> Result<String, String> {
-  if !is_markdown_file(path) {
-    return Err("只能打开 .md / .markdown 文件".into());
+  if !is_text_file(path) {
+    return Err("不支持此格式：只能打开 Markdown 或纯文本文件".into());
   }
   fs::read_to_string(path).map_err(|error| format!("读取文件失败：{error}"))
 }
 
 #[tauri::command]
-fn read_markdown_file(path: String) -> Result<String, String> {
-  read_markdown_file_at(Path::new(&path))
+fn read_markdown_file(app: tauri::AppHandle, path: String) -> Result<String, String> {
+  let file_path = Path::new(&path);
+  let content = read_markdown_file_at(file_path)?;
+  if let Some(parent) = file_path.parent() {
+    let scope = app.asset_protocol_scope();
+    if let Err(error) = scope.allow_directory(parent, true) {
+      log::warn!("允许独立文件资源目录失败：{error}");
+    }
+  }
+  Ok(content)
 }
 
 #[tauri::command]
 fn write_markdown_file(path: String, content: String) -> Result<(), String> {
+  suppress_file_watch();
   let target = PathBuf::from(&path);
-  if !is_markdown_file(&target) {
-    return Err("只能保存 .md / .markdown 文件".into());
+  if !is_text_file(&target) {
+    return Err("不支持此格式：只能保存 Markdown 或纯文本文件".into());
   }
-  if !target.is_file() {
-    return Err("文件不存在或已被移动".into());
-  }
+  // 文件被外部删除后，手动保存允许在原路径重建（自动保存由前端拦截，不会走到这里）。
   fs::write(&target, content).map_err(|error| format!("保存文件失败：{error}"))
 }
 
+
+static PENDING_OPEN_FILES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn markdown_paths_from_args(args: &[String], cwd: Option<&Path>) -> Vec<String> {
+  let mut paths: Vec<String> = Vec::new();
+  for arg in args {
+    if arg.is_empty() || arg.starts_with('-') {
+      continue;
+    }
+    let raw = Path::new(arg);
+    let resolved = if raw.is_absolute() {
+      raw.to_path_buf()
+    } else if let Some(cwd) = cwd {
+      cwd.join(raw)
+    } else {
+      continue;
+    };
+    if !is_markdown_file(&resolved) {
+      continue;
+    }
+    let Ok(canonical) = fs::canonicalize(&resolved) else {
+      continue;
+    };
+    if !canonical.is_file() {
+      continue;
+    }
+    let text = canonical.to_string_lossy().to_string();
+    if !paths.contains(&text) {
+      paths.push(text);
+    }
+  }
+  paths
+}
+
+fn queue_pending_open_files(paths: Vec<String>) {
+  if paths.is_empty() {
+    return;
+  }
+  if let Ok(mut pending) = PENDING_OPEN_FILES.lock() {
+    for path in paths {
+      if !pending.contains(&path) {
+        pending.push(path);
+      }
+    }
+  }
+}
+
+#[tauri::command]
+fn take_pending_open_files() -> Vec<String> {
+  PENDING_OPEN_FILES
+    .lock()
+    .map(|mut pending| std::mem::take(&mut *pending))
+    .unwrap_or_default()
+}
 
 #[tauri::command]
 fn create_notebook(
@@ -957,10 +1837,58 @@ fn create_notebook(
 }
 
 #[tauri::command]
+fn start_notebook_watch(app: tauri::AppHandle, root: String) -> Result<(), String> {
+  #[cfg(target_os = "windows")]
+  {
+    // root 为空表示当前没有打开笔记区，只监听外部打开的文件目录。
+    let root = if root.trim().is_empty() {
+      None
+    } else {
+      Some(PathBuf::from(root))
+    };
+    file_watch::start(app, root)
+  }
+  #[cfg(not(target_os = "windows"))]
+  {
+    let _ = (app, root);
+    Ok(())
+  }
+}
+
+#[tauri::command]
+fn stop_notebook_watch() {
+  #[cfg(target_os = "windows")]
+  {
+    file_watch::stop();
+  }
+}
+
+/// 更新要监听的外部文件（独立标签页）；内容变化会通过 external-fs-changed 通知前端。
+#[tauri::command]
+fn set_external_watch_files(paths: Vec<String>) -> Result<(), String> {
+  #[cfg(target_os = "windows")]
+  {
+    file_watch::set_external_files(paths)
+  }
+  #[cfg(not(target_os = "windows"))]
+  {
+    let _ = paths;
+    Ok(())
+  }
+}
+
+#[tauri::command]
 fn scan_notebook(app: tauri::AppHandle, root: String) -> Result<NotebookData, String> {
-  let data = notebook_data(Path::new(&root))?;
-  allow_notebook_assets(&app, Path::new(&data.root));
-  Ok(data)
+  #[cfg(target_os = "android")]
+  {
+    return android::notebook(&app, &root);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let data = notebook_data(Path::new(&root))?;
+    allow_notebook_assets(&app, Path::new(&data.root));
+    Ok(data)
+  }
 }
 
 #[tauri::command]
@@ -998,13 +1926,11 @@ fn pick_notebook_image(
   note_path: String,
   stamp: String,
 ) -> Result<Option<SavedImage>, String> {
-  let Some(source) = rfd::FileDialog::new()
-    .set_title("插入图片")
-    .add_filter(
-      "图片",
-      &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif"],
-    )
-    .pick_file()
+  let Some(source) = dialog::file(
+    "插入图片",
+    "图片",
+    &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif"],
+  )
   else {
     return Ok(None);
   };
@@ -1027,6 +1953,84 @@ fn pick_notebook_image(
   }
   allow_notebook_assets(&app, &root_path);
   Ok(Some(saved))
+}
+
+/// Android：弹系统图片选择器，把选中的图片存进 `.img/<年>/`，返回插入用的相对路径。
+/// 桌面端的 pick_notebook_image 走 rfd 文件对话框，Android 上那个垫片返回 None，
+/// 所以单独开一条命令走 SAF。
+/// 把选中的图片（content:// URI）存进 `.img/<年>/`，返回插入用的相对路径与元数据。
+/// 图库（ACTION_PICK）和 SAF（ACTION_OPEN_DOCUMENT）两条来源共用这一段。
+#[tauri::command]
+fn save_notebook_image_from_uri_android(
+  app: tauri::AppHandle,
+  root: String,
+  note_path: String,
+  stamp: String,
+  uri: String,
+) -> Result<Option<SavedImage>, String> {
+  #[cfg(target_os = "android")]
+  {
+    return save_android_image(&app, &root, &note_path, &stamp, &uri).map(Some);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = (&app, &root, &note_path, &stamp, &uri);
+    Ok(None)
+  }
+}
+
+#[cfg(target_os = "android")]
+fn save_android_image(
+  app: &tauri::AppHandle,
+  root: &str,
+  note_path: &str,
+  stamp: &str,
+  uri: &str,
+) -> Result<SavedImage, String> {
+  let (bytes, name) = android::read_uri(app, uri)?;
+  if bytes.is_empty() {
+    return Err("图片内容为空".into());
+  }
+  let extension = name
+    .rsplit_once('.')
+    .map(|(_, ext)| ext.to_string())
+    .ok_or("无法识别图片格式")?;
+  let extension = image_extension(&extension)?;
+  let stamp = image_stamp(stamp)?;
+  let year = &stamp[..4];
+  let id = image_sha(&bytes);
+  // 文件名带上内容哈希前 6 位，重复插入同一张图不会互相覆盖
+  let filename = format!("{stamp}-{}.{}", &id[..6], extension);
+  let workspace_path = format!(".img/{year}/{filename}");
+  let mime = format!("image/{extension}");
+  android::write_bytes(app, root, &workspace_path, &bytes, &mime)?;
+  Ok(SavedImage {
+    path: image_relative_path(note_path, &workspace_path)?,
+    workspace_path,
+    id,
+    filename,
+  })
+}
+
+#[tauri::command]
+fn pick_notebook_image_android(
+  app: tauri::AppHandle,
+  root: String,
+  note_path: String,
+  stamp: String,
+) -> Result<Option<SavedImage>, String> {
+  #[cfg(target_os = "android")]
+  {
+    let Some(uri) = android::pick_image(&app)? else {
+      return Ok(None);
+    };
+    return save_android_image(&app, &root, &note_path, &stamp, &uri).map(Some);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = (&app, &root, &note_path, &stamp);
+    Ok(None)
+  }
 }
 
 #[tauri::command]
@@ -1113,6 +2117,24 @@ fn copy_notebook_image(
   Ok(())
 }
 
+/// 当前是不是调试构建。前端拿它决定要不要显示底部状态条（「已保存 / 扫描 xxx ms」
+/// 这些是给开发看的），正式包里不该出现。
+#[tauri::command]
+fn is_debug_build() -> bool {
+  cfg!(debug_assertions)
+}
+
+/// 写文本到系统剪贴板。移动端复制代码块时用：WebView 77 下
+/// navigator.clipboard 不可靠，而「塞个隐藏 textarea 再 execCommand」会把
+/// 输入法顶出来，所以走原生剪贴板。
+#[tauri::command]
+fn copy_text(app: tauri::AppHandle, text: String) -> Result<(), String> {
+  app
+    .clipboard()
+    .write_text(text)
+    .map_err(|error| format!("复制失败：{error}"))
+}
+
 #[tauri::command]
 fn update_image_references(
   root: String,
@@ -1137,14 +2159,203 @@ fn update_image_references(
   image_index::sync_references(&root_path, &note_path, &links)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotePathMove {
+  old_path: String,
+  new_path: String,
+}
+
+/// 监听/启动检查发现笔记路径变化后，按旧→新路径修正图片链接和索引引用。
+/// 这是现有 App 内 move_note 的同一套逻辑，只是路径映射由前端按稳定 ID 算好传进来。
 #[tauri::command]
-fn read_workspace_file(root: String, path: String) -> Result<String, String> {
-  let absolute = safe_join(&root, &path)?;
-  fs::read_to_string(absolute).map_err(|error| format!("读取失败：{error}"))
+fn apply_note_path_moves(root: String, moves: Vec<NotePathMove>) -> Result<(), String> {
+  let root_path = fs::canonicalize(&root).map_err(|error| format!("笔记区不可访问：{error}"))?;
+  let mut seen = std::collections::HashSet::new();
+  for item in moves {
+    if item.old_path == item.new_path
+      || item.old_path.contains("..")
+      || item.new_path.contains("..")
+      || !seen.insert((item.old_path.clone(), item.new_path.clone()))
+    {
+      continue;
+    }
+    let links = match rewrite_note_image_links(&root_path, &item.old_path, &item.new_path) {
+      Ok(links) => links,
+      Err(error) => {
+        log::warn!(
+          "同步移动后图片链接失败（{} -> {}）：{error}",
+          item.old_path,
+          item.new_path
+        );
+        Vec::new()
+      }
+    };
+    let pairs: Vec<(String, String)> = links
+      .iter()
+      .map(|link| (link.workspace.clone(), link.new.clone()))
+      .collect();
+    if let Err(error) = image_index::move_note_references(
+      &root_path,
+      &item.old_path,
+      &item.new_path,
+      &pairs,
+    ) {
+      log::warn!(
+        "同步移动后图片索引失败（{} -> {}）：{error}",
+        item.old_path,
+        item.new_path
+      );
+    }
+  }
+  Ok(())
+}
+
+/// 直接修复当前笔记区里失效的图片相对链接，并用当前笔记内容重建索引引用。
+/// 仅用于一次性修复/显式维护；不会在打开/刷新时自动调用。
+#[tauri::command]
+fn repair_broken_image_links(root: String) -> Result<u32, String> {
+  let root_path = fs::canonicalize(&root).map_err(|error| format!("笔记区不可访问：{error}"))?;
+  let mut index = image_index::load(&root_path)?;
+  if index.images.is_empty() {
+    return Ok(0);
+  }
+  let root_text = root_path.to_string_lossy().to_string();
+  let mut by_filename: std::collections::HashMap<String, Vec<usize>> =
+    std::collections::HashMap::new();
+  for (position, record) in index.images.iter().enumerate() {
+    by_filename
+      .entry(record.filename.clone())
+      .or_default()
+      .push(position);
+  }
+  let data = notebook_data(&root_path)?;
+  let note_entries: Vec<(String, PathBuf)> = data
+    .entries
+    .into_iter()
+    .filter(|entry| entry.kind == "note" && is_markdown_file(Path::new(&entry.path)))
+    .map(|entry| {
+      let absolute = safe_join(&root_text, &entry.path);
+      (entry.path, absolute.unwrap_or_default())
+    })
+    .filter(|(_, absolute)| absolute.is_file())
+    .collect();
+  let mut rewritten = 0u32;
+  let mut references_by_path: std::collections::HashMap<String, Vec<image_index::ImageReference>> =
+    std::collections::HashMap::new();
+
+  for (note_path, absolute) in note_entries {
+    let mut content = fs::read_to_string(&absolute)
+      .map_err(|error| format!("读取笔记失败（{note_path}）：{error}"))?;
+    let mut seen_sources = std::collections::HashSet::new();
+    let sources = markdown_image_sources(&content);
+    for src in sources {
+      if !seen_sources.insert(src.clone()) {
+        continue;
+      }
+      let Ok(workspace) = workspace_image_path(&note_path, &src) else {
+        continue;
+      };
+      if root_path.join(&workspace).is_file() {
+        continue;
+      }
+      let clean = src
+        .split('#')
+        .next()
+        .unwrap_or(src.as_str())
+        .split('?')
+        .next()
+        .unwrap_or(src.as_str());
+      let decoded = decode_image_path(clean);
+      let Some(name) = Path::new(&decoded).file_name().and_then(|value| value.to_str()) else {
+        continue;
+      };
+      let Some(candidates) = by_filename.get(name) else {
+        continue;
+      };
+      let existing: Vec<&image_index::ImageRecord> = candidates
+        .iter()
+        .filter_map(|position| index.images.get(*position))
+        .filter(|record| root_path.join(&record.path).is_file())
+        .collect();
+      if existing.len() != 1 {
+        continue;
+      }
+      let Ok(new_link) = image_relative_path(&note_path, &existing[0].path) else {
+        continue;
+      };
+      if new_link != src && content.contains(&src) {
+        content = content.replace(&src, &new_link);
+        rewritten += 1;
+      }
+    }
+    let mut per_note: Vec<(String, String)> = Vec::new();
+    for src in markdown_image_sources(&content) {
+      let Ok(workspace) = workspace_image_path(&note_path, &src) else {
+        continue;
+      };
+      if !root_path.join(&workspace).is_file() {
+        continue;
+      }
+      if let Some(existing) = per_note.iter_mut().find(|(path, _)| *path == workspace) {
+        existing.1 = src;
+      } else {
+        per_note.push((workspace, src));
+      }
+    }
+    for (workspace, link) in per_note {
+      references_by_path
+        .entry(workspace)
+        .or_default()
+        .push(image_index::ImageReference {
+          note: note_path.clone(),
+          link,
+        });
+    }
+    if content != fs::read_to_string(&absolute).unwrap_or_default() {
+      fs::write(&absolute, content).map_err(|error| format!("写回笔记失败（{note_path}）：{error}"))?;
+    }
+  }
+
+  for record in &mut index.images {
+    record.references = references_by_path.remove(&record.path).unwrap_or_default();
+  }
+  image_index::save(&root_path, &index)?;
+  Ok(rewritten)
 }
 
 #[tauri::command]
-fn write_workspace_file(root: String, path: String, content: String) -> Result<(), String> {
+fn read_workspace_file(
+  app: tauri::AppHandle,
+  root: String,
+  path: String,
+) -> Result<String, String> {
+  #[cfg(target_os = "android")]
+  {
+    return android::read_text(&app, &root, &path);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    let absolute = safe_join(&root, &path)?;
+    fs::read_to_string(absolute).map_err(|error| format!("读取失败：{error}"))
+  }
+}
+
+#[tauri::command]
+fn write_workspace_file(
+  app: tauri::AppHandle,
+  root: String,
+  path: String,
+  content: String,
+) -> Result<(), String> {
+  #[cfg(target_os = "android")]
+  {
+    return android::write_text(&app, &root, &path, &content);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+  let _ = &app;
   if path.contains("..") {
     return Err("路径不能包含 ..".into());
   }
@@ -1158,12 +2369,12 @@ fn write_workspace_file(root: String, path: String, content: String) -> Result<(
     return Err("路径不在当前笔记区内".into());
   }
   fs::write(&target, content).map_err(|error| format!("写入失败：{error}"))
+  }
 }
 
 /// 列出笔记区里某个子目录下的文件（只返回文件名，不递归）。目录不存在时返回空列表。
-#[tauri::command]
-fn list_workspace_files(root: String, dir: String) -> Result<Vec<String>, String> {
-  let absolute = safe_join(&root, &dir)?;
+fn list_workspace_files_in(root: &str, dir: &str) -> Result<Vec<String>, String> {
+  let absolute = safe_join(root, dir)?;
   if !absolute.is_dir() {
     return Ok(Vec::new());
   }
@@ -1183,20 +2394,60 @@ fn list_workspace_files(root: String, dir: String) -> Result<Vec<String>, String
 }
 
 #[tauri::command]
-fn read_note(root: String, path: String) -> Result<String, String> {
-  let absolute = safe_join(&root, &path)?;
-  fs::read_to_string(absolute).map_err(|error| format!("读取失败：{error}"))
+fn list_workspace_files(
+  app: tauri::AppHandle,
+  root: String,
+  dir: String,
+) -> Result<Vec<String>, String> {
+  #[cfg(target_os = "android")]
+  {
+    return android::list_workspace_files(&app, &root, &dir);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    list_workspace_files_in(&root, &dir)
+  }
 }
 
 #[tauri::command]
-fn write_note(root: String, path: String, content: String) -> Result<(), String> {
-  let absolute = safe_join(&root, &path)?;
-  fs::write(absolute, content).map_err(|error| format!("保存失败：{error}"))
+fn read_note(app: tauri::AppHandle, root: String, path: String) -> Result<String, String> {
+  #[cfg(target_os = "android")]
+  {
+    return android::read_text(&app, &root, &path);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    let absolute = safe_join(&root, &path)?;
+    fs::read_to_string(absolute).map_err(|error| format!("读取失败：{error}"))
+  }
+}
+
+fn write_note_in(root: &str, path: &str, content: &str) -> Result<(), String> {
+    let absolute = safe_join(&root, &path)?;
+    fs::write(absolute, content).map_err(|error| format!("保存失败：{error}"))
 }
 
 #[tauri::command]
-fn create_note(root: String, parent: String, name: String) -> Result<NotebookEntry, String> {
-  check_name(&name)?;
+fn write_note(
+  app: tauri::AppHandle,
+  root: String,
+  path: String,
+  content: String,
+) -> Result<(), String> {
+  #[cfg(target_os = "android")]
+  {
+    return android::write_text(&app, &root, &path, &content);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    write_note_in(&root, &path, &content)
+  }
+}
+fn create_note_in(root: &str, parent: &str, name: &str) -> Result<NotebookEntry, String> {
+  check_name(name)?;
   let parent_path = safe_join(&root, &parent)?;
   if !parent_path.is_dir() {
     return Err("目标不是文件夹".into());
@@ -1214,8 +2465,39 @@ fn create_note(root: String, parent: String, name: String) -> Result<NotebookEnt
 }
 
 #[tauri::command]
-fn create_folder(root: String, parent: String, name: String) -> Result<NotebookEntry, String> {
+fn create_note(
+  app: tauri::AppHandle,
+  root: String,
+  parent: String,
+  name: String,
+) -> Result<NotebookEntry, String> {
+  suppress_file_watch();
+  #[cfg(target_os = "android")]
+  {
+    return android::create_note(&app, &root, &parent, &name);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    create_note_in(&root, &parent, &name)
+  }
+}
+#[tauri::command]
+fn create_folder(
+  app: tauri::AppHandle,
+  root: String,
+  parent: String,
+  name: String,
+) -> Result<NotebookEntry, String> {
+  suppress_file_watch();
   check_name(&name)?;
+  #[cfg(target_os = "android")]
+  {
+    return android::create_folder(&app, &root, &parent, &name);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+  let _ = &app;
   let parent_path = safe_join(&root, &parent)?;
   if !parent_path.is_dir() {
     return Err("目标不是文件夹".into());
@@ -1226,11 +2508,11 @@ fn create_folder(root: String, parent: String, name: String) -> Result<NotebookE
   }
   fs::create_dir(&target).map_err(|error| format!("新建文件夹失败：{error}"))?;
   Ok(entry_for(&target, Path::new(&root), "folder"))
+  }
 }
 
-#[tauri::command]
-fn rename_entry(root: String, path: String, name: String) -> Result<NotebookEntry, String> {
-  check_name(&name)?;
+fn rename_entry_in(root: &str, path: &str, name: &str) -> Result<NotebookEntry, String> {
+  check_name(name)?;
   let source = safe_join(&root, &path)?;
   let parent = source.parent().ok_or("路径没有父目录")?;
   let mut target_name = name.trim().to_string();
@@ -1253,9 +2535,64 @@ fn rename_entry(root: String, path: String, name: String) -> Result<NotebookEntr
     "file"
   };
   fs::rename(&source, &target).map_err(|error| format!("重命名失败：{error}"))?;
+  if let Err(error) = sync_image_index_after_rename(&root, &path, &target, kind == "folder") {
+    log::warn!("重命名后同步图片索引失败：{error}");
+  }
   Ok(entry_for(&target, Path::new(&root), kind))
 }
 
+fn sync_image_index_after_rename(
+  root: &str,
+  old_path: &str,
+  target: &Path,
+  is_folder: bool,
+) -> Result<(), String> {
+  let root_path = fs::canonicalize(root).map_err(|error| format!("笔记区不可访问：{error}"))?;
+  let new_path = target
+    .strip_prefix(&root_path)
+    .map_err(|_| "目标路径不在笔记区内".to_string())?
+    .to_string_lossy()
+    .replace('\\', "/");
+  if is_folder {
+    let mut files = Vec::new();
+    collect_note_files(target, &mut files)?;
+    for file in files {
+      if !is_markdown_file(&file) {
+        continue;
+      }
+      let relative = match file.strip_prefix(target) {
+        Ok(value) => value.to_string_lossy().replace('\\', "/"),
+        Err(_) => continue,
+      };
+      let old_note = format!("{}/{}", old_path.replace('\\', "/"), relative);
+      let new_note = format!("{}/{}", new_path, relative);
+      image_index::move_note_references(&root_path, &old_note, &new_note, &[])?;
+    }
+  } else if is_markdown_file(target) {
+    let old_note = old_path.replace('\\', "/");
+    image_index::move_note_references(&root_path, &old_note, &new_path, &[])?;
+  }
+  Ok(())
+}
+
+#[tauri::command]
+fn rename_entry(
+  app: tauri::AppHandle,
+  root: String,
+  path: String,
+  name: String,
+) -> Result<NotebookEntry, String> {
+  suppress_file_watch();
+  #[cfg(target_os = "android")]
+  {
+    return android::rename(&app, &root, &path, &name);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    rename_entry_in(&root, &path, &name)
+  }
+}
 fn collect_note_files(current: &Path, result: &mut Vec<PathBuf>) -> Result<(), String> {
   let directory = fs::read_dir(current).map_err(|error| format!("读取目录失败：{error}"))?;
   for item in directory {
@@ -1273,16 +2610,35 @@ fn collect_note_files(current: &Path, result: &mut Vec<PathBuf>) -> Result<(), S
 
 #[tauri::command]
 fn move_folder(
+  app: tauri::AppHandle,
   root: String,
   path: String,
   target_folder: String,
 ) -> Result<MovedFolder, String> {
-  let root_path = fs::canonicalize(&root).map_err(|error| format!("笔记区不可访问：{error}"))?;
-  let source = safe_join(&root, &path)?;
+  suppress_file_watch();
+  #[cfg(target_os = "android")]
+  {
+    return android::move_folder(&app, &root, &path, &target_folder);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    move_folder_in(&root, &path, &target_folder)
+  }
+}
+
+#[cfg(not(target_os = "android"))]
+fn move_folder_in(
+  root: &str,
+  path: &str,
+  target_folder: &str,
+) -> Result<MovedFolder, String> {
+  let root_path = fs::canonicalize(root).map_err(|error| format!("笔记区不可访问：{error}"))?;
+  let source = safe_join(root, path)?;
   if !source.is_dir() {
     return Err("只能拖动文件夹".into());
   }
-  let target_directory = safe_join(&root, &target_folder)?;
+  let target_directory = safe_join(root, target_folder)?;
   if !target_directory.is_dir() {
     return Err("目标不是文件夹".into());
   }
@@ -1387,8 +2743,7 @@ fn remove_folder_ids(root: String) -> Result<u32, String> {
   Ok(remove_folder_ids_in(&root_path))
 }
 
-#[tauri::command]
-fn move_entry(root: String, path: String, target_folder: String) -> Result<MovedNote, String> {
+fn move_entry_in(root: &str, path: &str, target_folder: &str) -> Result<MovedNote, String> {
   let root_path = fs::canonicalize(&root).map_err(|error| format!("笔记区不可访问：{error}"))?;
   let source = safe_join(&root, &path)?;
   if !source.is_file() {
@@ -1450,12 +2805,32 @@ fn move_entry(root: String, path: String, target_folder: String) -> Result<Moved
   })
 }
 
+#[tauri::command]
+fn move_entry(
+  app: tauri::AppHandle,
+  root: String,
+  path: String,
+  target_folder: String,
+) -> Result<MovedNote, String> {
+  suppress_file_watch();
+  #[cfg(target_os = "android")]
+  {
+    return android::move_note(&app, &root, &path, &target_folder);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    move_entry_in(&root, &path, &target_folder)
+  }
+}
 /// 启动页完成使命：按上次记忆的尺寸设置主窗口，再显示并聚焦。
 #[tauri::command]
 fn reveal_main(
   app: tauri::AppHandle,
   width: Option<f64>,
   height: Option<f64>,
+  x: Option<f64>,
+  y: Option<f64>,
 ) -> Result<(), String> {
   if let Some(main) = app.get_webview_window("main") {
     if let (Some(width), Some(height)) = (width, height) {
@@ -1463,6 +2838,9 @@ fn reveal_main(
       if width >= 900.0 && height >= 600.0 {
         let _ = main.set_size(tauri::Size::Logical(tauri::LogicalSize::new(width, height)));
       }
+    }
+    if let (Some(x), Some(y)) = (x, y) {
+      let _ = main.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
     }
     main.show().map_err(|error| error.to_string())?;
     let _ = main.set_focus();
@@ -1475,26 +2853,75 @@ fn exit_app(app: tauri::AppHandle) {
   app.exit(0);
 }
 
+/// 笔记区根的持久化。
+///
+/// 原先存在 WebView 的 localStorage 里，但重装 APK 后读到空值（存储被一起清掉），
+/// 表现为每次启动都要重新选目录。改存到应用数据目录，与 WebView 存储生命周期解耦。
+fn notebook_root_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+  let dir = app
+    .path()
+    .app_data_dir()
+    .map_err(|error| format!("应用数据目录不可用：{error}"))?;
+  fs::create_dir_all(&dir).map_err(|error| format!("创建应用数据目录失败：{error}"))?;
+  Ok(dir.join("notebook-root.json"))
+}
+
 #[tauri::command]
-fn delete_entry(root: String, path: String) -> Result<(), String> {
-  let absolute = safe_join(&root, &path)?;
-  trash::delete(&absolute).map_err(|error| format!("移动到回收站失败：{error}"))
+fn save_notebook_root(app: tauri::AppHandle, root: String) -> Result<(), String> {
+  let file = notebook_root_file(&app)?;
+  fs::write(&file, root).map_err(|error| format!("保存笔记区根失败：{error}"))
+}
+
+#[tauri::command]
+fn load_notebook_root(app: tauri::AppHandle) -> Result<Option<String>, String> {
+  let file = notebook_root_file(&app)?;
+  match fs::read_to_string(&file) {
+    Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+    Ok(_) => Ok(None),
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    Err(error) => Err(format!("读取笔记区根失败：{error}")),
+  }
+}
+
+#[tauri::command]
+fn delete_entry(app: tauri::AppHandle, root: String, path: String) -> Result<(), String> {
+  suppress_file_watch();
+  #[cfg(target_os = "android")]
+  {
+    return android::remove(&app, &root, &path);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    let absolute = safe_join(&root, &path)?;
+    trash::delete(&absolute).map_err(|error| format!("移动到回收站失败：{error}"))
+  }
 }
 
 /// 笔记文件的修改时间（毫秒），用于保存前检测外部修改（Syncthing 等）。
-#[tauri::command]
-fn note_modified(root: String, path: String) -> Result<u64, String> {
-  let absolute = safe_join(&root, &path)?;
-  let metadata = fs::metadata(&absolute).map_err(|error| format!("读取文件信息失败：{error}"))?;
+fn note_modified_at(path: &Path) -> Result<u64, String> {
+  let metadata = fs::metadata(path).map_err(|error| format!("读取文件信息失败：{error}"))?;
   Ok(millis(metadata.modified()))
 }
 
-/// 笔记文件内容的 SHA-256（十六进制）。保存前用它判断内容是否真的被外部改过。
 #[tauri::command]
-fn note_hash(root: String, path: String) -> Result<String, String> {
+fn note_modified(app: tauri::AppHandle, root: String, path: String) -> Result<u64, String> {
+  #[cfg(target_os = "android")]
+  {
+    return android::modified(&app, &root, &path);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    let absolute = safe_join(&root, &path)?;
+    note_modified_at(&absolute)
+  }
+}
+
+/// 笔记文件内容的 SHA-256（十六进制）。保存前用它判断内容是否真的被外部改过。
+fn note_hash_at(path: &Path) -> Result<String, String> {
   use sha2::{Digest, Sha256};
-  let absolute = safe_join(&root, &path)?;
-  let bytes = fs::read(&absolute).map_err(|error| format!("读取文件失败：{error}"))?;
+  let bytes = fs::read(path).map_err(|error| format!("读取文件失败：{error}"))?;
   // 统一行尾再哈希：只有换行符不同（CRLF ↔ LF）不算内容冲突
   let mut normalized = Vec::with_capacity(bytes.len());
   let mut index = 0;
@@ -1509,6 +2936,20 @@ fn note_hash(root: String, path: String) -> Result<String, String> {
   let mut hasher = Sha256::new();
   hasher.update(&normalized);
   Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[tauri::command]
+fn note_hash(app: tauri::AppHandle, root: String, path: String) -> Result<String, String> {
+  #[cfg(target_os = "android")]
+  {
+    return android::hash(&app, &root, &path);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    let absolute = safe_join(&root, &path)?;
+    note_hash_at(&absolute)
+  }
 }
 
 /// 用系统默认浏览器打开外部链接。只接受 http/https，避免把任意字符串交给系统。
@@ -1564,16 +3005,155 @@ fn reveal_path(root: String, path: String) -> Result<(), String> {
       .spawn()
       .map_err(|error| format!("打开文件管理器失败：{error}"))?;
   }
+  // Android 没有"在文件管理器中定位"这个概念（文件在 SAF 里，不是普通路径）
+  #[cfg(target_os = "android")]
+  {
+    let _ = absolute;
+    return Err("Android 暂不支持在文件管理器中定位".into());
+  }
+  #[cfg(not(target_os = "android"))]
   Ok(())
+}
+
+#[cfg(target_os = "android")]
+mod image_protocol {
+  use super::*;
+  use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+  use tauri::http::Response;
+
+  fn percent_decode(value: &str) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+      if bytes[index] == b'%' && index + 2 < bytes.len() {
+        let high = (bytes[index + 1] as char).to_digit(16);
+        let low = (bytes[index + 2] as char).to_digit(16);
+        if let (Some(high), Some(low)) = (high, low) {
+          out.push((high * 16 + low) as u8);
+          index += 3;
+          continue;
+        }
+      }
+      out.push(bytes[index]);
+      index += 1;
+    }
+    out
+  }
+
+  fn mime_for(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+      "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+      "image/jpeg"
+    } else if lower.ends_with(".gif") {
+      "image/gif"
+    } else if lower.ends_with(".webp") {
+      "image/webp"
+    } else if lower.ends_with(".svg") {
+      "image/svg+xml"
+    } else if lower.ends_with(".avif") {
+      "image/avif"
+    } else if lower.ends_with(".bmp") {
+      "image/bmp"
+    } else {
+      "application/octet-stream"
+    }
+  }
+
+  fn respond(status: u16, body: Vec<u8>, mime: &str) -> Response<Vec<u8>> {
+    Response::builder()
+      .status(status)
+      .header("content-type", mime)
+      .header("cache-control", "max-age=5")
+      .body(body)
+      .unwrap()
+  }
+
+  /// 从请求 URI 里取出 base64url(JSON{r,n,s}) 并读图。
+  ///
+  /// 为什么把「笔记路径 + 图片 src」交给 Rust 解析而不是前端：
+  /// 相对路径归一化（../../.img/x.png、编码、绝对路径）这套逻辑本来就在 Rust 里，
+  /// 前端只负责拼一个 URL，避免两边各写一份解析规则。
+  pub fn handle(app: &tauri::AppHandle, uri: &str) -> Response<Vec<u8>> {
+    let path = match uri.split("localhost").nth(1) {
+      Some(value) => value.trim_start_matches('/'),
+      None => return respond(400, Vec::new(), "text/plain"),
+    };
+    let decoded = percent_decode(path);
+    let json = match URL_SAFE_NO_PAD.decode(&decoded) {
+      Ok(value) => value,
+      Err(error) => return respond(400, error.to_string().into_bytes(), "text/plain"),
+    };
+    let payload: serde_json::Value = match serde_json::from_slice(&json) {
+      Ok(value) => value,
+      Err(error) => return respond(400, error.to_string().into_bytes(), "text/plain"),
+    };
+    let root = payload["r"].as_str().unwrap_or_default();
+    let note = payload["n"].as_str().unwrap_or_default();
+    let src = payload["s"].as_str().unwrap_or_default();
+
+    let workspace = match workspace_image_path(note, src) {
+      Ok(value) => value,
+      Err(error) => return respond(400, error.into_bytes(), "text/plain"),
+    };
+    match android::read_bytes(app, root, &workspace) {
+      Ok(bytes) => respond(200, bytes, mime_for(&workspace)),
+      Err(error) => respond(404, error.into_bytes(), "text/plain"),
+    }
+  }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   #[cfg(target_os = "windows")]
   migrate_app_data_dir();
-  tauri::Builder::default()
-    .plugin(tauri_plugin_clipboard_manager::init())
+  #[allow(unused_mut)]
+  let mut builder = tauri::Builder::default();
+  #[cfg(not(target_os = "android"))]
+  {
+    builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+      let paths = markdown_paths_from_args(&args, Some(Path::new(&cwd)));
+      if !paths.is_empty() {
+        queue_pending_open_files(paths);
+        let _ = app.emit("open-file-request", ());
+      }
+      if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+      }
+    }));
+  }
+  builder = builder.plugin(tauri_plugin_clipboard_manager::init());
+
+  #[cfg(target_os = "android")]
+  {
+    builder = builder
+      .plugin(tauri_plugin_android_fs::init())
+      // 图片：SAF 下没有 asset 协议可用的真实路径，改用自定义协议按 URI 读字节
+      .register_asynchronous_uri_scheme_protocol("mdimg", |context, request, responder| {
+        let handle = context.app_handle().clone();
+        let uri = request.uri().to_string();
+        std::thread::spawn(move || {
+          responder.respond(image_protocol::handle(&handle, &uri));
+        });
+      });
+  }
+
+  builder
     .setup(|app| {
+      #[cfg(not(target_os = "android"))]
+      {
+        let current_dir = std::env::current_dir().ok();
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let paths = markdown_paths_from_args(&args, current_dir.as_deref());
+        if !paths.is_empty() {
+          queue_pending_open_files(paths);
+          let _ = app.emit("open-file-request", ());
+        }
+      }
       if cfg!(debug_assertions) {
         app.handle().plugin(
           tauri_plugin_log::Builder::default()
@@ -1586,20 +3166,30 @@ pub fn run() {
     .invoke_handler(tauri::generate_handler![
       pick_folder,
       open_notebook,
-      open_markdown_file,
+      open_text_file,
+      take_pending_open_files,
       read_markdown_file,
       write_markdown_file,
       create_notebook,
       scan_notebook,
+      start_notebook_watch,
+      stop_notebook_watch,
+      set_external_watch_files,
       read_note,
       write_note,
       read_workspace_file,
       write_workspace_file,
       save_notebook_image,
       pick_notebook_image,
+      pick_notebook_image_android,
+      save_notebook_image_from_uri_android,
       rename_notebook_image,
       copy_notebook_image,
+      copy_text,
+      is_debug_build,
       update_image_references,
+      apply_note_path_moves,
+      repair_broken_image_links,
       create_note,
       create_folder,
       rename_entry,
@@ -1613,6 +3203,8 @@ pub fn run() {
       open_external_url,
       note_modified,
       note_hash,
+      save_notebook_root,
+      load_notebook_root,
       list_workspace_files
     ])
     .run(tauri::generate_context!())
@@ -1639,11 +3231,44 @@ mod tests {
     let root = temp_dir();
     let note = root.join("时间.md");
     fs::write(&note, "内容").unwrap();
-    let value = note_modified(root.to_string_lossy().to_string(), "时间.md".into()).unwrap();
+    let value = note_modified_at(&note).unwrap();
     assert!(value > 0);
     // 不存在的文件要报错（前端会吞掉并当作“无法比对”）
-    assert!(note_modified(root.to_string_lossy().to_string(), "没有.md".into()).is_err());
+    assert!(note_modified_at(&root.join("没有.md")).is_err());
     fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn command_line_open_accepts_only_markdown_files() {
+    let root = temp_dir();
+    let markdown = root.join("笔记.md");
+    let other = root.join("note.txt");
+    fs::write(&markdown, "# note").unwrap();
+    fs::write(&other, "plain").unwrap();
+    let args = vec![
+      markdown.to_string_lossy().to_string(),
+      other.to_string_lossy().to_string(),
+      "--flag".to_string(),
+    ];
+    let paths = markdown_paths_from_args(&args, Some(&root));
+    assert_eq!(paths.len(), 1);
+    assert_eq!(
+      paths[0],
+      fs::canonicalize(&markdown).unwrap().to_string_lossy().to_string()
+    );
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn detects_text_files() {
+    assert!(is_text_file(Path::new("a.md")));
+    assert!(is_text_file(Path::new("a.MARKDOWN")));
+    assert!(is_text_file(Path::new("a.txt")));
+    assert!(is_text_file(Path::new("a.json")));
+    assert!(is_text_file(Path::new("a.xml")));
+    assert!(!is_text_file(Path::new("a.png")));
+    assert!(!is_text_file(Path::new("a.exe")));
+    assert!(!is_text_file(Path::new("a")));
   }
 
   #[test]
@@ -1653,17 +3278,13 @@ mod tests {
     fs::write(root.join(".mdynote").join("mold").join("b.md"), "b").unwrap();
     fs::write(root.join(".mdynote").join("mold").join("a.md"), "a").unwrap();
     fs::write(root.join(".mdynote").join("mold").join("x.txt"), "x").unwrap();
-    let names = list_workspace_files(
-      root.to_string_lossy().to_string(),
-      ".mdynote/mold".into(),
+    let names = list_workspace_files_in(
+      &root.to_string_lossy(),
+      ".mdynote/mold",
     )
     .unwrap();
     assert_eq!(names, vec!["a.md", "b.md"]);
-    let empty = list_workspace_files(
-      root.to_string_lossy().to_string(),
-      ".mdynote/none".into(),
-    )
-    .unwrap();
+    let empty = list_workspace_files_in(&root.to_string_lossy(), ".mdynote/none").unwrap();
     assert!(empty.is_empty());
     fs::remove_dir_all(root).unwrap();
   }
@@ -1673,22 +3294,22 @@ mod tests {
     let root = temp_dir();
     let note = root.join("哈希.md");
     fs::write(&note, "内容一").unwrap();
-    let first = note_hash(root.to_string_lossy().to_string(), "哈希.md".into()).unwrap();
+    let first = note_hash_at(&note).unwrap();
     assert_eq!(first.len(), 64);
     // 内容不变 → 哈希不变；只改 mtime 不影响
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(&note, "内容一").unwrap();
-    let same = note_hash(root.to_string_lossy().to_string(), "哈希.md".into()).unwrap();
+    let same = note_hash_at(&note).unwrap();
     assert_eq!(first, same);
     // 只有换行符不同（CRLF vs LF）不算内容变化
     fs::write(&note, "内容一\r\n第二行\r\n").unwrap();
-    let crlf = note_hash(root.to_string_lossy().to_string(), "哈希.md".into()).unwrap();
+    let crlf = note_hash_at(&note).unwrap();
     fs::write(&note, "内容一\n第二行\n").unwrap();
-    let lf = note_hash(root.to_string_lossy().to_string(), "哈希.md".into()).unwrap();
+    let lf = note_hash_at(&note).unwrap();
     assert_eq!(crlf, lf);
     // 内容变了 → 哈希变化
     fs::write(&note, "内容二").unwrap();
-    let changed = note_hash(root.to_string_lossy().to_string(), "哈希.md".into()).unwrap();
+    let changed = note_hash_at(&note).unwrap();
     assert_ne!(first, changed);
     fs::remove_dir_all(root).unwrap();
   }
@@ -1751,19 +3372,19 @@ mod tests {
     }
 
     let root_text = root.to_string_lossy().to_string();
-    let created = create_note(root_text.clone(), "".into(), "新笔记".into()).unwrap();
+    let created = create_note_in(&root_text, "", "新笔记").unwrap();
     assert_eq!(created.kind, "note");
     assert!(root.join("新笔记.md").exists());
 
-    write_note(root_text.clone(), created.path.clone(), "hello".into()).unwrap();
+    write_note_in(&root_text, &created.path, "hello").unwrap();
     assert_eq!(fs::read_to_string(root.join("新笔记.md")).unwrap(), "hello");
 
-    let renamed = rename_entry(root_text, created.path, "改名".into()).unwrap();
+    let renamed = rename_entry_in(&root_text, &created.path, "改名").unwrap();
     assert!(root.join("改名.md").exists());
     assert_eq!(renamed.title, "改名");
 
     let root_text = root.to_string_lossy().to_string();
-    let renamed_asset = rename_entry(root_text, "资料.json".into(), "资料改.json".into()).unwrap();
+    let renamed_asset = rename_entry_in(&root_text, "资料.json", "资料改.json").unwrap();
     assert_eq!(renamed_asset.kind, "file");
     assert!(root.join("资料改.json").exists());
     assert!(!root.join("资料改.json.json").exists());
@@ -1800,7 +3421,7 @@ mod tests {
     .unwrap();
 
     let root_text = root.to_string_lossy().to_string();
-    let moved = move_folder(root_text.clone(), "a".into(), "b".into()).unwrap();
+    let moved = move_folder_in(&root_text, "a", "b").unwrap();
     assert_eq!(moved.entry.path, "b/a");
     assert_eq!(moved.notes.len(), 1);
     assert_eq!(moved.notes[0].old_path, "a/sub/note.md");
@@ -1811,7 +3432,7 @@ mod tests {
       "![x](../../../.img/2026/x.png)\n"
     );
 
-    let error = move_folder(root_text.clone(), "b/a".into(), "b/a/sub".into()).unwrap_err();
+    let error = move_folder_in(&root_text, "b/a", "b/a/sub").unwrap_err();
     assert_eq!(error, "不能把文件夹移动到它自己或子文件夹里");
 
     fs::remove_dir_all(root).unwrap();
@@ -1946,18 +3567,32 @@ mod tests {
 
     assert_eq!(read_markdown_file_at(&file).unwrap(), "# 原标题\n");
     assert_eq!(
-      read_markdown_file(file.to_string_lossy().to_string()).unwrap(),
+      read_markdown_file_at(&file).unwrap(),
       "# 原标题\n"
     );
     write_markdown_file(file.to_string_lossy().to_string(), "# 新标题\n".into()).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "# 新标题\n");
 
+    // txt / json 等纯文本现在也允许读写（按纯文本打开）
     let txt = root.join("note.txt");
     fs::write(&txt, "plain").unwrap();
-    assert!(read_markdown_file_at(&txt).is_err());
-    assert!(write_markdown_file(txt.to_string_lossy().to_string(), "x".into()).is_err());
+    assert_eq!(read_markdown_file_at(&txt).unwrap(), "plain");
+    write_markdown_file(txt.to_string_lossy().to_string(), "plain2".into()).unwrap();
+    assert_eq!(fs::read_to_string(&txt).unwrap(), "plain2");
+    let json = root.join("data.json");
+    fs::write(&json, "{}").unwrap();
+    assert_eq!(read_markdown_file_at(&json).unwrap(), "{}");
+    // 二进制/未知格式拒绝
+    let png = root.join("a.png");
+    fs::write(&png, [0u8, 1, 2]).unwrap();
+    assert!(read_markdown_file_at(&png).is_err());
+    // 被外部删除的文件，手动保存可以按原路径重建
+    let missing = root.join("missing.md");
+    write_markdown_file(missing.to_string_lossy().to_string(), "重建".into()).unwrap();
+    assert_eq!(fs::read_to_string(&missing).unwrap(), "重建");
+    // 父目录不存在时仍然失败（不自动创建目录）
     assert!(write_markdown_file(
-      root.join("missing.md").to_string_lossy().to_string(),
+      root.join("no-dir").join("x.md").to_string_lossy().to_string(),
       "x".into()
     )
     .is_err());
@@ -1986,7 +3621,7 @@ mod tests {
     .unwrap();
 
     let root_text = root.to_string_lossy().to_string();
-    let moved = move_entry(root_text.clone(), "a/note.md".into(), "b/c".into()).unwrap();
+    let moved = move_entry_in(&root_text, "a/note.md", "b/c").unwrap();
     assert_eq!(moved.entry.path, "b/c/note.md");
     assert!(!root.join("a/note.md").exists());
     assert_eq!(moved.links.len(), 1, "应返回被改写的图片链接");
@@ -2003,16 +3638,16 @@ mod tests {
     fs::create_dir_all(root.join("d")).unwrap();
     fs::write(root.join("d/note.md"), "other").unwrap();
     assert!(
-      move_entry(root_text.clone(), "b/c/note.md".into(), "d".into()).is_err(),
+      move_entry_in(&root_text, "b/c/note.md", "d").is_err(),
       "目标目录同名文件应拒绝移动"
     );
 
     assert!(
-      move_entry(root_text.clone(), "b".into(), "d".into()).is_err(),
+      move_entry_in(&root_text, "b", "d").is_err(),
       "只能移动笔记文件"
     );
 
-    let same = move_entry(root_text, "b/c/note.md".into(), "b/c".into()).unwrap();
+    let same = move_entry_in(&root_text, "b/c/note.md", "b/c").unwrap();
     assert!(same.links.is_empty(), "移动到原目录应是 no-op");
     assert_eq!(same.entry.path, "b/c/note.md");
 
@@ -2041,7 +3676,7 @@ mod tests {
     .unwrap();
 
     let root_text = root.to_string_lossy().to_string();
-    let moved = move_entry(root_text, "a/note.md".into(), "b".into()).unwrap();
+    let moved = move_entry_in(&root_text, "a/note.md", "b").unwrap();
     assert_eq!(moved.entry.path, "b/note.md");
     assert_eq!(moved.links.len(), 1);
     assert_eq!(
@@ -2055,6 +3690,108 @@ mod tests {
     assert_eq!(index.images[0].references[0].note, "b/note.md");
     assert_eq!(index.images[0].references[0].link, saved.path);
 
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn apply_note_path_moves_rewrites_links_and_index_reference() {
+    let root = temp_dir();
+    fs::create_dir_all(root.join("old")).unwrap();
+    fs::create_dir_all(root.join("new/deeper")).unwrap();
+    fs::write(root.join("old/note.md"), "![x](../.img/2026/x.jpg)").unwrap();
+    fs::create_dir_all(root.join(".img/2026")).unwrap();
+    fs::write(root.join(".img/2026/x.jpg"), b"img").unwrap();
+    image_index::register(
+      &root,
+      "old/note.md",
+      ".img/2026/x.jpg",
+      "x.jpg",
+      "sha-x",
+      "../.img/2026/x.jpg",
+    )
+    .unwrap();
+    fs::rename(root.join("old/note.md"), root.join("new/deeper/note.md")).unwrap();
+
+    apply_note_path_moves(
+      root.to_string_lossy().to_string(),
+      vec![NotePathMove {
+        old_path: "old/note.md".into(),
+        new_path: "new/deeper/note.md".into(),
+      }],
+    )
+    .unwrap();
+
+    let content = fs::read_to_string(root.join("new/deeper/note.md")).unwrap();
+    assert_eq!(content, "![x](../../.img/2026/x.jpg)");
+    let index = image_index::load(&root).unwrap();
+    assert_eq!(index.images[0].references[0].note, "new/deeper/note.md");
+    assert_eq!(index.images[0].references[0].link, "../../.img/2026/x.jpg");
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn direct_repair_fixes_broken_link_by_unique_image_filename() {
+    let root = temp_dir();
+    fs::create_dir_all(root.join("new/deeper")).unwrap();
+    fs::create_dir_all(root.join(".img/2026")).unwrap();
+    fs::write(root.join(".img/2026/装机.jpg"), b"img").unwrap();
+    fs::write(
+      root.join("new/deeper/note.md"),
+      "![x](../.img/2026/装机.jpg)\n",
+    )
+    .unwrap();
+    image_index::register(
+      &root,
+      "old/note.md",
+      ".img/2026/装机.jpg",
+      "装机.jpg",
+      "sha-image",
+      "../.img/2026/装机.jpg",
+    )
+    .unwrap();
+
+    let fixed = repair_broken_image_links(root.to_string_lossy().to_string()).unwrap();
+    assert_eq!(fixed, 1);
+    let content = fs::read_to_string(root.join("new/deeper/note.md")).unwrap();
+    assert!(content.contains("../../.img/2026/装机.jpg"));
+    let index = image_index::load(&root).unwrap();
+    let references = &index.images[0].references;
+    assert_eq!(references.len(), 1);
+    assert_eq!(references[0].note, "new/deeper/note.md");
+    assert_eq!(references[0].link, "../../.img/2026/装机.jpg");
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn folder_rename_updates_index_note_paths() {
+    let root = temp_dir();
+    fs::create_dir_all(root.join("old")).unwrap();
+    let saved = save_image_bytes(&root, "old/note.md", "20261129101421", "png", b"x").unwrap();
+    fs::write(
+      root.join("old/note.md"),
+      format!("![x]({})\n", saved.path),
+    )
+    .unwrap();
+    image_index::register(
+      &root,
+      "old/note.md",
+      &saved.workspace_path,
+      &saved.filename,
+      &saved.id,
+      &saved.path,
+    )
+    .unwrap();
+
+    rename_entry_in(
+      root.to_string_lossy().as_ref(),
+      "old",
+      "renamed",
+    )
+    .unwrap();
+    let index = image_index::load(&root).unwrap();
+    assert_eq!(index.images[0].references[0].note, "renamed/note.md");
+    assert_eq!(index.images[0].references[0].link, saved.path);
+    assert!(root.join("renamed/note.md").exists());
     fs::remove_dir_all(root).unwrap();
   }
 }

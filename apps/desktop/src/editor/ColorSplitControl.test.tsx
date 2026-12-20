@@ -50,6 +50,32 @@ describe('ColorSplitControl', () => {
     expect(onCommit).not.toHaveBeenCalled()
   })
 
+  it('instant 模式没有确定/取消，点色块立即提交', async () => {
+    const onApply = vi.fn()
+    const onCommit = vi.fn()
+    await render(
+      <ColorSplitControl
+        label="高亮"
+        instant
+        value="#fff3a3"
+        palette={['#fff3a3', '#bde0fe']}
+        onApply={onApply}
+        onCommit={onCommit}
+        defaultOpen
+      />,
+    )
+
+    expect(document.body.textContent).not.toContain('确定')
+    expect(document.body.textContent).not.toContain('取消')
+
+    const chips = document.querySelectorAll<HTMLButtonElement>('.color-chip')
+    expect(chips.length).toBe(2)
+    await act(async () => {
+      chips[1].click()
+    })
+    expect(onCommit).toHaveBeenCalledWith('#bde0fe')
+  })
+
   it('下拉里选色后点确定才提交，点取消不提交', async () => {
     const onApply = vi.fn()
     const onCommit = vi.fn()

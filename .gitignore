@@ -46,3 +46,5 @@ research/
 
 docs/
 apps/desktop/README.md
+# ---------- 输入法自检页的实时日志 ----------
+.spike-log/

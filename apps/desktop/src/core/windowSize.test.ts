@@ -37,4 +37,23 @@ describe('窗口尺寸记忆', () => {
     localStorage.setItem(WINDOW_SIZE_KEY, '{broken')
     expect(loadWindowSize()).toBeNull()
   })
+
+  it('记住窗口位置；旧数据没有位置时仍能恢复尺寸', () => {
+    saveWindowSize({ width: 1200, height: 800, x: -320, y: 140 })
+    expect(loadWindowSize()).toEqual({
+      width: 1200,
+      height: 800,
+      x: -320,
+      y: 140,
+    })
+
+    localStorage.setItem(WINDOW_SIZE_KEY, JSON.stringify({ width: 1000, height: 700 }))
+    expect(loadWindowSize()).toEqual({ width: 1000, height: 700 })
+
+    localStorage.setItem(
+      WINDOW_SIZE_KEY,
+      JSON.stringify({ width: 1000, height: 700, x: 'bad', y: 12 }),
+    )
+    expect(loadWindowSize()).toEqual({ width: 1000, height: 700 })
+  })
 })

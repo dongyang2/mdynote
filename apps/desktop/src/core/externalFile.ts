@@ -2,10 +2,10 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { splitFrontmatter } from './frontmatter'
 import { isTauriRuntime } from './notebook'
 
-export interface ExternalMarkdownFile {
+export interface ExternalTextFile {
   /** 磁盘绝对路径 */
   path: string
-  /** 文件名（含 .md 后缀） */
+  /** 文件名（含后缀） */
   name: string
   /** 文件原始内容 */
   content: string
@@ -34,9 +34,50 @@ export interface ExternalTabsSession {
 const EXTERNAL_TABS_KEY = 'mdynote.externalTabs.v1'
 const LEGACY_EXTERNAL_TABS_KEY = 'mnote.externalTabs.v1'
 
-/** 打开单个 Markdown 文件；取消时返回 null。 */
-export async function openMarkdownFile(): Promise<ExternalMarkdownFile | null> {
-  return invoke<ExternalMarkdownFile | null>('open_markdown_file')
+/**
+ * 常见纯文本扩展名：按纯文本打开（不做 Markdown 解析）。
+ * 客户端"官方支持"的仍然只有 Markdown 和 txt；这些只是能只读/纯文本编辑地打开。
+ */
+export const PLAIN_TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
+  'txt', 'text', 'log', 'json', 'jsonc', 'json5', 'xml', 'xsd', 'xsl', 'svg', 'yaml', 'yml',
+  'toml', 'ini', 'cfg', 'conf', 'properties', 'env', 'csv', 'tsv', 'html', 'htm', 'xhtml',
+  'css', 'scss', 'less', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'java', 'kt', 'c',
+  'h', 'cc', 'cpp', 'cxx', 'hpp', 'cs', 'go', 'rs', 'rb', 'php', 'pl', 'lua', 'r', 'sql',
+  'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'ps1', 'tex', 'sty', 'cls', 'bib', 'rst', 'adoc',
+  'org', 'diff', 'patch', 'srt', 'vtt', 'ics',
+  'proto', 'graphql', 'gql', 'vue', 'svelte', 'astro', 'swift', 'dart', 'scala', 'groovy',
+  'gradle', 'mk', 'cmake', 'm', 'mm',
+])
+
+/** 没有扩展名、但很常见的纯文本文件名（小写比较）。 */
+const PLAIN_TEXT_FILENAMES: ReadonlySet<string> = new Set([
+  '.gitignore', '.gitattributes', '.editorconfig', '.env', '.npmrc', '.prettierrc',
+  '.eslintrc', 'dockerfile', 'makefile', 'rakefile', 'gemfile', 'procfile', 'license',
+  'readme', 'changelog',
+])
+
+function extensionOf(path: string): string {
+  const name = fileNameOf(path).toLowerCase()
+  const dot = name.lastIndexOf('.')
+  return dot >= 0 ? name.slice(dot + 1) : ''
+}
+
+/** 是不是按纯文本处理的文件（不含 Markdown）。 */
+export function isPlainTextFile(path: string): boolean {
+  const name = fileNameOf(path).toLowerCase()
+  if (PLAIN_TEXT_FILENAMES.has(name)) return true
+  const extension = extensionOf(path)
+  return extension !== '' && PLAIN_TEXT_EXTENSIONS.has(extension)
+}
+
+/** Markdown 或受支持的纯文本。 */
+export function isSupportedTextFile(path: string): boolean {
+  return isMarkdownPath(path) || isPlainTextFile(path)
+}
+
+/** 打开单个文本文件（筛选默认 md/txt，也支持常见纯文本）；取消时返回 null。 */
+export async function openTextFile(): Promise<ExternalTextFile | null> {
+  return invoke<ExternalTextFile | null>('open_text_file')
 }
 
 /** 按绝对路径读取 Markdown 文件（用于恢复标签和拖拽打开）。 */
@@ -69,6 +110,16 @@ export function isExternalMarkdownPath(path: string): boolean {
   return isMarkdownPath(path) && isAbsoluteFilePath(path)
 }
 
+/** 笔记区外的、受支持的文本文件（Markdown 或常见纯文本）。 */
+export function isExternalTextPath(path: string): boolean {
+  return isSupportedTextFile(path) && isAbsoluteFilePath(path)
+}
+
+/** 笔记区外的纯文本文件（非 Markdown）。 */
+export function isExternalPlainTextPath(path: string): boolean {
+  return isPlainTextFile(path) && !isMarkdownPath(path) && isAbsoluteFilePath(path)
+}
+
 export function fileNameOf(path: string): string {
   const parts = path.replace(/\\/g, '/').split('/')
   return parts[parts.length - 1] || path
@@ -82,7 +133,7 @@ export function externalTitleFor(
   const title = data.title
   if (typeof title === 'string' && title.trim()) return title.trim()
   const name = fileNameOf(path)
-  return name.replace(/\.(?:md|markdown)$/i, '') || name
+  return name.replace(/\.[^.]+$/, '') || name
 }
 
 export function loadExternalTabsSession(): ExternalTabsSession {
@@ -97,7 +148,7 @@ export function loadExternalTabsSession(): ExternalTabsSession {
           new Set(
             parsed.paths.filter(
               (path): path is string =>
-                typeof path === 'string' && isExternalMarkdownPath(path),
+                typeof path === 'string' && isExternalTextPath(path),
             ),
           ),
         )
@@ -214,4 +265,24 @@ export function resolveExternalImage(src: string, filePath: string): string {
   if (!src || !filePath || !isTauriRuntime()) return src
   const absolute = resolveExternalImagePath(filePath, src)
   return absolute ? convertFileSrc(absolute) : src
+}
+
+/** 读取并清空由 Windows 文件关联/命令行启动时带来的待打开文件。 */
+export async function takePendingOpenFiles(): Promise<string[]> {
+  return invoke<string[]>('take_pending_open_files')
+}
+
+/** 把绝对文件路径拆成「所在目录」和「文件名」；没有目录时返回 null。 */
+export function splitAbsoluteFile(
+  path: string,
+): { dir: string; name: string } | null {
+  const index = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  if (index < 0) return null
+  const name = path.slice(index + 1)
+  if (!name) return null
+  if (index === 0) return { dir: path[0], name }
+  let dir = path.slice(0, index)
+  // Windows 盘根：E:\a.md → 目录要保留分隔符 E:\，否则 safe_join 认不出来
+  if (/^[A-Za-z]:$/.test(dir)) dir += path[index]
+  return { dir, name }
 }

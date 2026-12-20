@@ -32,6 +32,16 @@ afterEach(async () => {
   document.body.innerHTML = ''
 })
 
+describe('标签页悬停提示', () => {
+  it('显示文件全名而不是「拖动排序」', async () => {
+    await mountApp()
+    const tab = container!.querySelector<HTMLElement>('.tab')
+    expect(tab).not.toBeNull()
+    expect(tab!.getAttribute('title')).toBe('第一篇：颜色与字号')
+    expect(tab!.getAttribute('title')).not.toBe('拖动排序')
+  })
+})
+
 describe('窗口透明度', () => {
   it('启动时把设置的透明度应用到主界面', async () => {
     localStorage.setItem('mdynote.settings.v1', JSON.stringify({ windowOpacity: 0.8 }))

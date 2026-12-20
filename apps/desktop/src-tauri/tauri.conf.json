@@ -1,7 +1,7 @@
 {
   "$schema": "../../../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "mdynote",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "identifier": "com.mdynote.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -60,7 +60,9 @@
         ],
         "installMode": "currentUser",
         "installerIcon": "icons/icon.ico",
-        "uninstallerIcon": "icons/icon.ico"
+        "uninstallerIcon": "icons/icon.ico",
+        "template": "windows/installer.nsi",
+        "installerHooks": "windows/installer-hooks.nsh"
       }
     },
     "android": {

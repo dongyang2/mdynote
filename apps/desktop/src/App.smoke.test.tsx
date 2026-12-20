@@ -33,7 +33,7 @@ describe('App smoke', () => {
     })
     expect(document.body.textContent).toContain('新建笔记区')
     expect(document.body.textContent).toContain('打开笔记区')
-    expect(document.body.textContent).toContain('打开 Markdown 文件')
+    expect(document.body.textContent).toContain('打开文件')
     expect(document.body.textContent).toContain('关闭')
 
     await act(async () => {

@@ -15,9 +15,9 @@
   npm run tauri:build   # 打 NSIS 安装包（2.8MB）
 
 一键打包（推荐）：
-  scripts\pack.bat              # 同步 Cargo 版本 -> 跑测试 -> 打包 -> 打印相对路径和 SHA256
-  scripts\pack.bat --skip-tests # 跳过测试只打包
-  scripts\pack.bat --keep-old   # 保留旧版本安装包
+  scripts\pack-win-release.bat              # 同步 Cargo 版本 -> 跑测试 -> 打包 -> 打印相对路径和 SHA256
+  scripts\pack-win-release.bat --skip-tests # 跳过测试只打包
+  scripts\pack-win-release.bat --keep-old   # 保留旧版本安装包
 
 打包说明：
   产物：apps\desktop\src-tauri\target\release\bundle\nsis\mdynote_<版本>_x64-setup.exe
@@ -25,8 +25,12 @@
   NSIS + WiX 工具链已预置在 src-tauri\target\.tauri\，配合 bundle.useLocalToolsDir 离线打包，
   不再从 GitHub 下载（本机直连 GitHub 会 timeout: global）
 
-WebView2 参数已固定为 --disable-gpu-compositing（防鼠标指针闪烁，见 docs/webview-gpu-switch.md）：
-  scripts\win-mnote-webview.bat [nogpu|nodcomp|--raw-args] [dev|exe]   # 仅实验用
+WebView2 参数已固定为 --disable-gpu-compositing（防鼠标指针闪烁，见 docs/webview-gpu-switch.md），
+写在 tauri.conf.json 的 additionalBrowserArgs 里，不再用启动脚本。
+
+安卓打包（release，arm64，自动用本机 debug keystore 签名）：
+  scripts\pack-android-release.bat
+  # 产物：apps\desktop\src-tauri\target\release\bundle\android\mdynote_<版本>_arm64-release.apk
 
 纯 Web 原型（不需要 Rust）：
   npm run dev           # 根目录

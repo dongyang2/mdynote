@@ -14,7 +14,7 @@ import {
   UnorderedListOutlined,
 } from '@ant-design/icons'
 import type { Editor } from '@tiptap/core'
-import { colorToTone } from './highlight'
+import { toggleHighlightColor, toggleTextColor } from './formatting'
 import { ColorSplitControl } from './ColorSplitControl'
 import { TablePicker } from './TablePicker'
 import type { AppSettings } from '../core/settings'
@@ -74,15 +74,6 @@ export function Toolbar({
       editor.chain().focus().unsetStyledText().run()
     } else {
       editor.chain().focus().setStyledText(next).run()
-    }
-  }
-
-  const applyHighlight = (hex: string) => {
-    const tone = colorToTone(hex)
-    if (tone) {
-      editor.chain().focus().setHighlight({ tone, color: null }).run()
-    } else {
-      editor.chain().focus().setHighlight({ tone: null, color: hex }).run()
     }
   }
 
@@ -164,23 +155,25 @@ export function Toolbar({
         <span className="picker-label">字色</span>
         <ColorSplitControl
           label="字色"
+          instant
           defaultOpen={demoColorOpen}
           value={settings.defaultTextColor}
           palette={settings.textPalette}
-          onApply={() => applyStyle({ color: settings.defaultTextColor })}
+          onApply={() => toggleTextColor(editor, settings.defaultTextColor)}
           onCommit={(color) => {
-            applyStyle({ color })
+            toggleTextColor(editor, color)
             onDefaultsChange({ defaultTextColor: color })
           }}
         />
         <span className="picker-label">高亮</span>
         <ColorSplitControl
           label="高亮"
+          instant
           value={settings.defaultHighlightColor}
           palette={settings.highlightPalette}
-          onApply={() => applyHighlight(settings.defaultHighlightColor)}
+          onApply={() => toggleHighlightColor(editor, settings.defaultHighlightColor)}
           onCommit={(color) => {
-            applyHighlight(color)
+            toggleHighlightColor(editor, color)
             onDefaultsChange({ defaultHighlightColor: color })
           }}
         />

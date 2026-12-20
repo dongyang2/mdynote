@@ -54,6 +54,23 @@ async function mountToolbar() {
   })
 }
 
+describe('Toolbar 字色/高亮取色器', () => {
+  it('两个取色器都没有确定/取消，点色块立即生效', async () => {
+    await mountToolbar()
+    for (const label of ['字色', '高亮']) {
+      await act(async () => {
+        document
+          .querySelector<HTMLButtonElement>(`button[aria-label="选择${label}"]`)
+          ?.click()
+      })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(document.querySelector('.color-actions')).toBeNull()
+      expect(document.body.textContent).not.toContain('确定')
+      expect(document.body.textContent).not.toContain('取消')
+    }
+  })
+})
+
 describe('Toolbar 行内代码按钮', () => {
   it('放在代码块按钮右边', async () => {
     await mountToolbar()

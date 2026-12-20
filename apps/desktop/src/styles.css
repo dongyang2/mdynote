@@ -42,7 +42,10 @@ body {
 /* 启动恢复笔记区时的过渡页：盖住界面，避免欢迎页先闪一下。 */
 .boot-splash {
   position: fixed;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 1000;
   display: flex;
   flex-direction: column;
@@ -977,7 +980,10 @@ body.tree-dragging * {
 
 .table-overlay {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   pointer-events: none;
   z-index: 12;
 }
@@ -1319,7 +1325,10 @@ body.settings-modal-dragging * {
 
 .palette-add input[type='color'] {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   opacity: 0;
   cursor: pointer;
 }
@@ -1926,7 +1935,10 @@ body.resizing * {
 
 .context-menu-backdrop {
   position: fixed;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 1000;
 }
 
@@ -2441,6 +2453,10 @@ body.resizing * {
 }
 
 .code-block-header {
+  /* 头部的语言选择/复制是控件，别被拖选进文本选区（移动端没有原生手柄，
+     用户用「扩/收」按钮调整范围时很容易越过这一行，把控件文字也选进去 */
+  -webkit-user-select: none;
+  user-select: none;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -2655,4 +2671,68 @@ body.resizing * {
 
 .template-open:hover {
   background: #f3f0e9;
+}
+
+/* ---------- 移动端外壳（src/mobile）----------
+   桌面端的 .mdynote-prosemirror 左右各 62px 内边距，在手机(~400px 宽)上
+   会吃掉近三分之一宽度；标题字号也是按桌面 1440px 宽设计的。
+   这里只在 .mobile-editor 作用域内收紧，桌面 App 完全不受影响。 */
+.mobile-editor .mdynote-prosemirror {
+  padding: 12px 16px 24px;
+  font-size: 16.5px;
+  line-height: 1.78;
+}
+
+.mobile-editor .mdynote-prosemirror h1 {
+  font-size: 25px;
+  margin: 0.9em 0 0.4em;
+  letter-spacing: 0;
+}
+
+.mobile-editor .mdynote-prosemirror h2 {
+  font-size: 22px;
+  margin: 0.9em 0 0.38em;
+}
+
+.mobile-editor .mdynote-prosemirror h3 {
+  font-size: 19.5px;
+  margin: 0.85em 0 0.35em;
+}
+
+.mobile-editor .mdynote-prosemirror h4,
+.mobile-editor .mdynote-prosemirror h5,
+.mobile-editor .mdynote-prosemirror h6 {
+  font-size: 17px;
+  margin: 0.8em 0 0.3em;
+}
+
+.mobile-editor .mdynote-prosemirror img {
+  max-width: 100%;
+}
+
+/* 表格：桌面上靠宽度自适应，手机上那就是所有列挤成一坨。
+   改成让表格按内容撑开、容器横向滚动，手指左右滑就能看完整张表。 */
+.mobile-editor .mdynote-prosemirror .tableWrapper {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
+.mobile-editor .mdynote-prosemirror table {
+  width: max-content;
+  min-width: 100%;
+}
+
+.mobile-editor .mdynote-prosemirror th,
+.mobile-editor .mdynote-prosemirror td {
+  min-width: 7.5em;
+  max-width: 18em;
+}
+
+/* 老 WebView（Android 10 自带的 Chrome 77）不支持 flex 的 gap，
+   移动端顶栏的间距用 margin 兜底。新内核走 gap 那一支，不受影响。 */
+@supports not (gap: 1px) {
+  .mobile-topbar > * + * {
+    margin-left: 10px;
+  }
 }

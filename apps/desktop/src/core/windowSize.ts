@@ -1,6 +1,9 @@
 export interface WindowSize {
   width: number
   height: number
+  /** 窗口左上角（逻辑像素）；旧记录或未移动过时没有 */
+  x?: number
+  y?: number
 }
 
 export const WINDOW_SIZE_KEY = 'mdynote.windowSize.v1'
@@ -27,6 +30,16 @@ export function normalizeWindowSize(
   return { width: normalizedWidth, height: normalizedHeight }
 }
 
+function normalizeWindowPosition(
+  x: unknown,
+  y: unknown,
+): { x: number; y: number } | null {
+  const positionX = Number(x)
+  const positionY = Number(y)
+  if (!Number.isFinite(positionX) || !Number.isFinite(positionY)) return null
+  return { x: Math.round(positionX), y: Math.round(positionY) }
+}
+
 function screenLimit(): { maxWidth: number; maxHeight: number } {
   if (typeof window === 'undefined' || !window.screen) {
     return { maxWidth: Number.POSITIVE_INFINITY, maxHeight: Number.POSITIVE_INFINITY }
@@ -43,14 +56,22 @@ export function loadWindowSize(): WindowSize | null {
   try {
     const raw = window.localStorage.getItem(WINDOW_SIZE_KEY)
     if (!raw) return null
-    const parsed = JSON.parse(raw) as { width?: unknown; height?: unknown }
+    const parsed = JSON.parse(raw) as {
+      width?: unknown
+      height?: unknown
+      x?: unknown
+      y?: unknown
+    }
     const { maxWidth, maxHeight } = screenLimit()
-    return normalizeWindowSize(
+    const size = normalizeWindowSize(
       Number(parsed.width),
       Number(parsed.height),
       maxWidth,
       maxHeight,
     )
+    if (!size) return null
+    const position = normalizeWindowPosition(parsed.x, parsed.y)
+    return position ? { ...size, ...position } : size
   } catch {
     return null
   }
@@ -65,10 +86,12 @@ export function saveWindowSize(size: WindowSize): WindowSize | null {
     maxHeight,
   )
   if (!normalized) return null
+  const position = normalizeWindowPosition(size.x, size.y)
+  const value = position ? { ...normalized, ...position } : normalized
   try {
-    window.localStorage.setItem(WINDOW_SIZE_KEY, JSON.stringify(normalized))
+    window.localStorage.setItem(WINDOW_SIZE_KEY, JSON.stringify(value))
   } catch {
     // 隐私模式/存储不可用时忽略，下次仍用默认尺寸。
   }
-  return normalized
+  return value
 }

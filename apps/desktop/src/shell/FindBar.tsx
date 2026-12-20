@@ -3,7 +3,12 @@ import type { InputRef } from 'antd'
 import { Button, Input, message } from 'antd'
 import { CloseOutlined, DownOutlined, UpOutlined } from '@ant-design/icons'
 import type { Editor } from '@tiptap/core'
-import { findInDocument, selectFindMatch, type FindMatch } from '../editor/find'
+import {
+  findInDocument,
+  pickFindMatchIndex,
+  selectFindMatch,
+  type FindMatch,
+} from '../editor/find'
 
 export interface PlainFindMatch {
   from: number
@@ -82,10 +87,28 @@ export function FindBar({
 
   const move = (delta: number) => {
     if (matchCount === 0) return
-    const next =
-      index < 0 && delta > 0
-        ? 0
-        : (index + delta + matchCount) % matchCount
+    // 每次都从当前光标/选区出发：向上用选区起点，向下用选区终点。
+    // 这样点击正文改动光标后，再点“下一个/上一个”会从新位置开始算。
+    const direction: 1 | -1 = delta > 0 ? 1 : -1
+    let anchor: number
+    if (isPlain) {
+      const textarea = plainTextareaRef?.current
+      anchor = textarea
+        ? delta > 0
+          ? textarea.selectionEnd
+          : textarea.selectionStart
+        : delta > 0
+          ? 0
+          : plainValue.length
+    } else {
+      anchor = delta > 0 ? editor.state.selection.to : editor.state.selection.from
+    }
+    const next = pickFindMatchIndex(
+      isPlain ? plainMatches : matches,
+      anchor,
+      direction,
+    )
+    if (next < 0) return
     setIndex(next)
     if (isPlain) {
       const match = plainMatches[next]
@@ -116,34 +139,42 @@ export function FindBar({
     if (!term.trim() || matchCount === 0) return
     if (isPlain) return
     const textMatches = matches.filter((match) => match.kind === 'text')
-    if (textMatches.length === 0) {
-      message.info('当前匹配在公式内部，暂不支持替换')
-      return
-    }
     if (all) {
+      if (textMatches.length === 0) {
+        message.info('当前匹配在公式内部，暂不支持替换')
+        return
+      }
       const transaction = editor.state.tr
       for (const match of textMatches.slice().reverse()) {
         if (replacement) transaction.insertText(replacement, match.from, match.to)
         else transaction.delete(match.from, match.to)
       }
       editor.view.dispatch(transaction)
-    } else {
-      const current = index >= 0 ? matches[index] : undefined
-      if (current?.kind === 'math') {
-        message.info('当前匹配在公式内部，暂不支持替换')
-        return
-      }
-      const target = current?.kind === 'text' ? current : textMatches[0]
-      if (!target) return
-      const transaction = editor.state.tr
-      if (replacement) transaction.insertText(replacement, target.from, target.to)
-      else transaction.delete(target.from, target.to)
-      editor.view.dispatch(transaction)
+      const next = findInDocument(editor, term)
+      setMatches(next)
+      setIndex(-1)
+      editor.commands.setSearchHighlights(next, -1)
+      return
     }
+    // 单处替换和“查找下一个”一样从当前光标/选区开始算
+    const anchor = editor.state.selection.to
+    const target = matches[pickFindMatchIndex(matches, anchor, 1)]
+    if (!target) return
+    if (target.kind === 'math') {
+      message.info('当前匹配在公式内部，暂不支持替换')
+      return
+    }
+    const transaction = editor.state.tr
+    if (replacement) transaction.insertText(replacement, target.from, target.to)
+    else transaction.delete(target.from, target.to)
+    editor.view.dispatch(transaction)
     const next = findInDocument(editor, term)
     setMatches(next)
     setIndex(-1)
     editor.commands.setSearchHighlights(next, -1)
+    // 光标移到替换后的文本末尾，下一次查找/替换就从这里继续
+    const caret = Math.min(target.from + replacement.length, editor.state.doc.content.size)
+    editor.chain().setTextSelection(caret).scrollIntoView().run()
   }
 
   const replacePlain = (all: boolean) => {
@@ -159,8 +190,10 @@ export function FindBar({
       onPlainChange(result, result.length, result.length)
       return
     }
-    const target =
-      plainMatches[index >= 0 ? index : 0] ?? plainMatches[0]
+    // 单处替换：从 textarea 当前光标/选区往后找下一处
+    const textarea = plainTextareaRef?.current
+    const anchor = textarea ? textarea.selectionEnd : plainValue.length
+    const target = plainMatches[pickFindMatchIndex(plainMatches, anchor, 1)]
     if (!target) return
     const next =
       plainValue.slice(0, target.from) +

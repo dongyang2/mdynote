@@ -1,6 +1,6 @@
 [package]
 name = "mdynote"
-version = "0.2.6"
+version = "0.2.7"
 description = "mdynote markdown editor"
 authors = ["you"]
 license = ""
@@ -24,11 +24,23 @@ log = "0.4"
 tauri = { version = "2.12.7", features = ["protocol-asset"] }
 tauri-plugin-log = "2"
 tauri-plugin-clipboard-manager = "2"
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
-trash = "5"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 sha2 = "0.10"
+
+# 文件对话框和回收站只有桌面端有；Android 上分别用 SAF 选择器和直接删除，
+# 而且 rfd 的 xdg-portal feature 在 aarch64-linux-android 上会直接编译失败。
+[target.'cfg(target_os = "android")'.dependencies]
+# SAF（存储访问框架）：Android 上没有可用的绝对路径，必须通过 URI 访问用户选定的目录。
+tauri-plugin-android-fs = "31"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
+trash = "5"
+tauri-plugin-single-instance = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+notify = "8"
 
 # 发布包瘦身：exe 12MB -> 约 8MB。strip 去掉符号，lto + codegen-units=1 减少冗余代码，
 # opt-level="s" 优化体积，panic="abort" 省掉 unwind 表。

@@ -15,7 +15,7 @@ import { Highlight } from './highlight'
 import { BlockMathMarkdown, InlineMathMarkdown } from './math'
 import { SearchHighlight } from './searchHighlight'
 import { CodeHighlight, codeLowlight } from './codeBlock'
-import { CodeBlockView } from './CodeBlockView'
+import { createCodeBlockView } from './CodeBlockView'
 import { NotebookImage, type ImageMenuPayload } from './notebookImage'
 import { LinkClick } from './linkClick'
 import { InlineCode } from './inlineCode'
@@ -30,6 +30,8 @@ export interface EditorImageHooks {
   onImageFiles?: (files: File[], position: number | undefined, editor: Editor) => void
   onImageContextMenu?: (payload: ImageMenuPayload) => void
   onImageDoubleClick?: (payload: ImageMenuPayload) => void
+  /** 移动端：代码块头部改用原生控件（antd 的样式在 Chrome 77 上不生效）。 */
+  mobile?: boolean
 }
 
 /**
@@ -93,7 +95,7 @@ export function createExtensions(hooks: EditorImageHooks = {}) {
     TaskItem.configure({ nested: true }),
     CodeBlockLowlight.extend({
       addNodeView() {
-        return ReactNodeViewRenderer(CodeBlockView)
+        return ReactNodeViewRenderer(createCodeBlockView(Boolean(hooks.mobile)))
       },
     }).configure({ lowlight }),
     CodeHighlight,

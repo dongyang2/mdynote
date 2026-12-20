@@ -10,11 +10,13 @@ interface ColorSplitControlProps {
   onCommit: (color: string) => void
   defaultOpen?: boolean
   showApply?: boolean
+  /** 选中颜色立即生效、不显示确定/取消（高亮用） */
+  instant?: boolean
 }
 
 /**
  * 左侧色块：直接应用当前默认颜色。
- * 右侧箭头：打开调色板，选择后点「确定」才生效，点「取消」不改默认色。
+ * 右侧箭头：打开调色板；默认选择后点「确定」才生效，instant 模式则点击即生效、没有确定/取消。
  */
 export function ColorSplitControl({
   label,
@@ -24,6 +26,7 @@ export function ColorSplitControl({
   onCommit,
   defaultOpen = false,
   showApply = true,
+  instant = false,
 }: ColorSplitControlProps) {
   const [open, setOpen] = useState(defaultOpen)
   const [draft, setDraft] = useState(value)
@@ -46,7 +49,14 @@ export function ColorSplitControl({
             className={`color-chip ${draft.toLowerCase() === color.toLowerCase() ? 'selected' : ''}`}
             style={{ background: color }}
             title={color}
-            onClick={() => setDraft(color)}
+            onClick={() => {
+              if (instant) {
+                onCommit(color)
+                setOpen(false)
+              } else {
+                setDraft(color)
+              }
+            }}
           />
         ))}
       </div>
@@ -56,6 +66,12 @@ export function ColorSplitControl({
           value={draft}
           disabledAlpha
           onChange={(color) => setDraft(color.toHexString())}
+          onChangeComplete={(color) => {
+            if (instant) {
+              onCommit(color.toHexString())
+              setOpen(false)
+            }
+          }}
         >
           <button
             type="button"
@@ -72,27 +88,29 @@ export function ColorSplitControl({
         <code>{draft}</code>
       </div>
 
-      <div className="color-actions">
-        <Button
-          size="small"
-          onClick={() => {
-            setDraft(value)
-            setOpen(false)
-          }}
-        >
-          取消
-        </Button>
-        <Button
-          size="small"
-          className="color-confirm-button"
-          onClick={() => {
-            onCommit(draft)
-            setOpen(false)
-          }}
-        >
-          确定
-        </Button>
-      </div>
+      {!instant && (
+        <div className="color-actions">
+          <Button
+            size="small"
+            onClick={() => {
+              setDraft(value)
+              setOpen(false)
+            }}
+          >
+            取消
+          </Button>
+          <Button
+            size="small"
+            className="color-confirm-button"
+            onClick={() => {
+              onCommit(draft)
+              setOpen(false)
+            }}
+          >
+            确定
+          </Button>
+        </div>
+      )}
     </div>
   )
 
