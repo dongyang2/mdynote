@@ -1,10 +1,21 @@
 import type { WorkspaceItem } from './mockWorkspace'
 import type { NotebookData, NotebookEntry } from './notebook'
-import { normalizeInstant, type MetaEntry, type NotebookMeta } from './meta'
+import { normalizeInstant, updateMetaIfChanged, type MetaEntry, type NotebookMeta } from './meta'
 import { beijingInstant } from './time'
 
 export function instantString(milliseconds: number): string {
   return beijingInstant(milliseconds || Date.now())
+}
+
+function laterInstant(a: string, b: string): string {
+  const left = normalizeInstant(a)
+  const right = normalizeInstant(b)
+  const leftMs = Date.parse(left)
+  const rightMs = Date.parse(right)
+  if (Number.isFinite(leftMs) && Number.isFinite(rightMs)) return leftMs >= rightMs ? left : right
+  if (Number.isFinite(leftMs)) return left
+  if (Number.isFinite(rightMs)) return right
+  return left || right
 }
 
 export function entryToItem(entry: NotebookEntry): WorkspaceItem {
@@ -18,6 +29,7 @@ export function entryToItem(entry: NotebookEntry): WorkspaceItem {
     title: entry.kind === 'file' || (entry.kind === 'note' && !markdown)
       ? filename
       : entry.title,
+    ...(entry.headerModified ? { headerModified: entry.headerModified } : {}),
     created: instantString(entry.created),
     modified: instantString(entry.modified),
   }
@@ -25,6 +37,36 @@ export function entryToItem(entry: NotebookEntry): WorkspaceItem {
 
 export function notebookItems(data: NotebookData): WorkspaceItem[] {
   return data.entries.map(entryToItem)
+}
+
+/** 扫描时只持久化目录结构、身份和内容指纹变化，不因遍历顺序或文件系统时间漂移写回。 */
+export function needsMetaWrite(previous: NotebookMeta, next: NotebookMeta): boolean {
+  function changed(before: MetaEntry[], after: MetaEntry[]) {
+    if (before.length !== after.length) return true
+    const byPath = new Map(before.map((entry) => [entry.path, entry]))
+    return after.some((entry) => {
+      const old = byPath.get(entry.path)
+      return !old || old.id !== entry.id || old.created !== entry.created ||
+        old.contentHash !== entry.contentHash ||
+        (old.title !== undefined && old.title !== entry.title)
+    })
+  }
+  return previous.update !== next.update ||
+    changed(previous.notes, next.notes) || changed(previous.folders, next.folders)
+}
+
+/** 写入内容后更新内容指纹；只有规范化内容 hash 真的变化了才推进 modified。 */
+export function applyNoteContentHash(
+  item: WorkspaceItem,
+  previousHash: string | undefined,
+  nextHash: string,
+  now: string,
+): WorkspaceItem {
+  return {
+    ...item,
+    contentHash: nextHash,
+    modified: previousHash !== undefined && previousHash !== nextHash ? now : item.modified,
+  }
 }
 
 export function notebookItemsWithMeta(
@@ -64,7 +106,11 @@ export function notebookItemsWithMeta(
     if (!old && (!byPath?.id || isFolder)) old = byPath
 
     const created = normalizeInstant(old?.created) || item.created
-    const modified = item.modified
+    // 已有 meta 与笔记头都可能带版本时间：取较新的，保证冲突选择和显示口径一致。
+    const metaModified = normalizeInstant(old?.modified) || item.modified
+    const headerModified = normalizeInstant(item.headerModified ?? undefined)
+    const modified = laterInstant(metaModified, headerModified)
+    const contentHash = entry.kind === 'note' ? old?.contentHash : undefined
     const title =
       entry.kind === 'note' && !/\.(md|markdown)$/i.test(entry.path)
         ? item.title
@@ -77,12 +123,23 @@ export function notebookItemsWithMeta(
       path: entry.path,
       created,
       modified,
+      ...(contentHash ? { contentHash } : {}),
       title,
     }
     if (entry.kind === 'folder') folders.push(next)
     else if (entry.kind === 'note') notes.push(next)
-    return { ...item, id: metaId, title, created, modified }
+    return {
+      ...item,
+      id: metaId,
+      title,
+      created,
+      modified,
+      ...(contentHash ? { contentHash } : {}),
+    }
   })
 
-  return { items, meta: { version: 1, folders, notes } }
+  return {
+    items,
+    meta: updateMetaIfChanged(meta, { version: 1, update: meta.update, folders, notes }),
+  }
 }

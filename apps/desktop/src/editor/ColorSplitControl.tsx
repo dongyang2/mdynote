@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Button, ColorPicker, Popover, Tooltip } from 'antd'
+import type { Color } from 'antd/es/color-picker'
 import { DownOutlined } from '@ant-design/icons'
 
 interface ColorSplitControlProps {
@@ -29,7 +30,9 @@ export function ColorSplitControl({
   instant = false,
 }: ColorSplitControlProps) {
   const [open, setOpen] = useState(defaultOpen)
-  const [draft, setDraft] = useState(value)
+  // 保留取色器的 HSB 信息：黑色等不同圆点位置可能对应同一个 HEX。
+  const [draft, setDraft] = useState<string | Color>(value)
+  const hex = typeof draft === 'string' ? draft : draft.toHexString()
 
   useEffect(() => {
     if (!open) setDraft(value)
@@ -46,7 +49,7 @@ export function ColorSplitControl({
         {palette.map((color) => (
           <button
             key={color}
-            className={`color-chip ${draft.toLowerCase() === color.toLowerCase() ? 'selected' : ''}`}
+            className={`color-chip ${hex.toLowerCase() === color.toLowerCase() ? 'selected' : ''}`}
             style={{ background: color }}
             title={color}
             onClick={() => {
@@ -65,12 +68,10 @@ export function ColorSplitControl({
         <ColorPicker
           value={draft}
           disabledAlpha
-          onChange={(color) => setDraft(color.toHexString())}
+          onChange={setDraft}
           onChangeComplete={(color) => {
-            if (instant) {
-              onCommit(color.toHexString())
-              setOpen(false)
-            }
+            // 松手只提交，保留调色板供连续微调。
+            if (instant) onCommit(color.toHexString())
           }}
         >
           <button
@@ -80,12 +81,12 @@ export function ColorSplitControl({
           >
             <span
               className="color-custom-trigger-swatch"
-              style={{ background: draft }}
+              style={{ background: hex }}
             />
             自定义
           </button>
         </ColorPicker>
-        <code>{draft}</code>
+        <code>{hex}</code>
       </div>
 
       {!instant && (
@@ -103,7 +104,7 @@ export function ColorSplitControl({
             size="small"
             className="color-confirm-button"
             onClick={() => {
-              onCommit(draft)
+              onCommit(hex)
               setOpen(false)
             }}
           >

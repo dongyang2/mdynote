@@ -6,21 +6,21 @@
 //! 2. 外部打开的文件：监听其所在目录（非递归，同一目录只订阅一次），任何变化
 //!    （含原地改内容）都发 `external-fs-changed {paths}`，由前端按“磁盘优先”对账。
 //!
-//! 事件按 500ms 静默防抖合并，最长等待 2s；App 自己写入/移动后的短暂抑制窗口内
-//! 不产生通知。`notify` 在 Windows 上由 ReadDirectoryChangesW 驱动，不做轮询。
+//! 事件按 500ms 静默防抖合并，最长等待 2s；自己写入只抑制文件树通知，不能吞掉另一窗口的文件变化。
+//! `notify` 在 Windows 上由 ReadDirectoryChangesW 驱动，不做轮询。
 
 use notify::{
   event::ModifyKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
 use serde_json::json;
 use std::{
-  collections::HashSet,
+  collections::{HashMap, HashSet},
   path::{Component, Path, PathBuf},
   sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
   },
-  thread::{self, JoinHandle},
+  thread,
   time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
@@ -29,20 +29,44 @@ const DEBOUNCE: Duration = Duration::from_millis(500);
 const MAX_WAIT: Duration = Duration::from_secs(2);
 const MAX_PATHS: usize = 200;
 
+use crate::desktop_windows::{FILES, MAIN};
+
+#[derive(Clone, Default)]
+struct ExternalFiles(HashMap<String, HashSet<PathBuf>>);
+
+impl ExternalFiles {
+  fn set(&mut self, label: &str, paths: HashSet<PathBuf>) {
+    if paths.is_empty() {
+      self.0.remove(label);
+    } else {
+      self.0.insert(label.into(), paths);
+    }
+  }
+
+  fn merged(&self) -> HashSet<PathBuf> {
+    self.0.values().flatten().cloned().collect()
+  }
+}
+
+type Subscriptions = Arc<Mutex<ExternalFiles>>;
+
 struct ActiveWatch {
   watcher: RecommendedWatcher,
   stop: Arc<AtomicBool>,
-  handle: Option<JoinHandle<()>>,
-  root: Option<PathBuf>,
-  /// 当前监听的外部文件（规范化绝对路径），和监听线程共享。
-  extra_files: Arc<Mutex<HashSet<PathBuf>>>,
-  /// 已经订阅的外部文件所在目录。
+  extra_files: Subscriptions,
   extra_dirs: HashSet<PathBuf>,
 }
 
-static ACTIVE: Mutex<Option<ActiveWatch>> = Mutex::new(None);
-/// 前端登记的外部文件集合；监听尚未启动时先存下来，启动时再订阅。
-static PENDING_EXTRA: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+impl Drop for ActiveWatch {
+  fn drop(&mut self) {
+    // 销毁窗口时不在 UI 线程 join 可能正在投递事件的线程。watcher 释放后通道断开。
+    self.stop.store(true, Ordering::Relaxed);
+  }
+}
+
+// 切换/关闭笔记区不能打断外部文件的防抖批次，两个通道各有独立的 watcher。
+static NOTEBOOK: Mutex<Option<ActiveWatch>> = Mutex::new(None);
+static EXTERNAL: Mutex<Option<ActiveWatch>> = Mutex::new(None);
 static SUPPRESS_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// App 内部写盘/移动/改名/新建/删除后，让监听暂时忽略自己产生的通知。
@@ -82,27 +106,7 @@ fn path_is_visible(path: &Path, root: &Path) -> bool {
 
 /// 统一成小写、正斜杠、去掉 `\\?\` 前缀，用于外部路径比较。
 fn normalize_path(path: &Path) -> String {
-  let text = path.to_string_lossy().replace('\\', "/");
-  let text = text.strip_prefix("//?/").unwrap_or(&text).to_string();
-  if cfg!(windows) {
-    text.to_lowercase()
-  } else {
-    text
-  }
-}
-
-fn path_is_under(path: &Path, root: &Path) -> bool {
-  let root_norm = normalize_path(root);
-  let path_norm = normalize_path(path);
-  if path_norm == root_norm {
-    return true;
-  }
-  let prefix = if root_norm.ends_with('/') {
-    root_norm
-  } else {
-    format!("{root_norm}/")
-  };
-  path_norm.starts_with(&prefix)
+  crate::explorer_path(path).to_string_lossy().replace('\\', "/").to_lowercase()
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -126,6 +130,20 @@ fn is_any_change_kind(kind: &EventKind) -> bool {
     kind,
     EventKind::Any | EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_)
   )
+}
+
+// 冲突副本可能出现在平时忽略的 .mdynote/sync 内，也可能在本地保存抑制期到达。
+fn conflict_arrived(event: &Event, root: Option<&Path>) -> bool {
+  let Some(root) = root else { return false };
+  if !is_any_change_kind(&event.kind) || matches!(event.kind, EventKind::Remove(_)) {
+    return false;
+  }
+  event.paths.iter().any(|path| {
+    let Ok(relative) = path.strip_prefix(root) else { return false };
+    let name = relative.to_string_lossy();
+    name.contains(".sync-conflict-")
+      && crate::sync_conflict::original_path(&name.replace('\\', "/")).is_some()
+  })
 }
 
 /// 返回 (是否需要刷新笔记区文件树, 命中的外部文件路径)。
@@ -161,7 +179,7 @@ fn push_external(target: &mut Vec<String>, paths: &[PathBuf]) {
     if target.len() >= MAX_PATHS {
       return;
     }
-    let text = path.to_string_lossy().to_string();
+    let text = crate::explorer_path(path).to_string_lossy().into_owned();
     if !target.contains(&text) {
       target.push(text);
     }
@@ -173,6 +191,7 @@ fn wait_for_quiet(
   root: Option<&Path>,
   extra_files: &HashSet<PathBuf>,
   tree_changed: &mut bool,
+  conflict: &mut bool,
   external: &mut Vec<String>,
 ) -> bool {
   let first_at = Instant::now();
@@ -185,10 +204,12 @@ fn wait_for_quiet(
     if quiet_left.is_zero() {
       return true;
     }
-    match rx.recv_timeout(quiet_left) {
+    match rx.recv_timeout(quiet_left.min(MAX_WAIT.saturating_sub(first_at.elapsed()))) {
       Ok(Ok(event)) => {
         let (tree, paths) = event_flags(&event, root, extra_files);
-        if tree || !paths.is_empty() {
+        let arrived = conflict_arrived(&event, root);
+        *conflict |= arrived;
+        if arrived || tree || !paths.is_empty() {
           last_relevant = Instant::now();
           if tree {
             *tree_changed = true;
@@ -214,7 +235,7 @@ fn watch_loop(
   root: Option<PathBuf>,
   rx: mpsc::Receiver<notify::Result<Event>>,
   stop: Arc<AtomicBool>,
-  extra_files: Arc<Mutex<HashSet<PathBuf>>>,
+  extra_files: Subscriptions,
 ) {
   while !stop.load(Ordering::Relaxed) {
     let first = match rx.recv_timeout(Duration::from_millis(200)) {
@@ -225,7 +246,7 @@ fn watch_loop(
     let snapshot = || {
       extra_files
         .lock()
-        .map(|guard| guard.clone())
+        .map(|guard| guard.merged())
         .unwrap_or_default()
     };
     let current_extra = snapshot();
@@ -234,48 +255,51 @@ fn watch_loop(
       Err(_) => (root.is_some(), Vec::new()),
     };
     let relevant = tree_changed || !external_paths.is_empty();
-    if !relevant || is_suppressed() {
+    let mut conflict = first.as_ref().is_ok_and(|event| conflict_arrived(event, root.as_deref()));
+    if !conflict && (!relevant || (root.is_some() && is_suppressed())) {
       continue;
     }
     let mut external: Vec<String> = Vec::new();
     push_external(&mut external, &external_paths);
-    let current_extra = snapshot();
-    if !wait_for_quiet(&rx, root.as_deref(), &current_extra, &mut tree_changed, &mut external) {
+    if !wait_for_quiet(&rx, root.as_deref(), &current_extra, &mut tree_changed, &mut conflict, &mut external) {
       return;
     }
-    if stop.load(Ordering::Relaxed) || is_suppressed() {
+    if stop.load(Ordering::Relaxed) || (root.is_some() && !conflict && is_suppressed()) {
       continue;
     }
-    if tree_changed {
+    if tree_changed || conflict {
       if let Some(root) = &root {
         let payload = json!({ "root": root.to_string_lossy() });
-        if let Err(error) = app.emit("notebook-fs-changed", payload) {
+        if let Err(error) = app.emit_to(MAIN, "notebook-fs-changed", payload) {
           log::warn!("发送文件监听事件失败：{error}");
         }
       }
     }
     if !external.is_empty() {
-      let payload = json!({ "paths": external });
-      if let Err(error) = app.emit("external-fs-changed", payload) {
-        log::warn!("发送外部文件监听事件失败：{error}");
+      let subscriptions = extra_files.lock().map(|files| files.clone()).unwrap_or_default();
+      for (label, watched) in subscriptions.0 {
+        let paths: Vec<_> = external.iter()
+          .filter(|path| watched.iter().any(|file| same_path(file, Path::new(path))))
+          .collect();
+        if !paths.is_empty() {
+          if let Err(error) = app.emit_to(label.as_str(), "external-fs-changed", json!({ "paths": paths })) {
+            log::warn!("发送外部文件监听事件失败：{error}");
+          }
+        }
       }
     }
   }
 }
 
-/// 把外部文件所在目录订阅到当前 watcher 上（笔记区内部已递归监听，跳过）。
+/// 合并两个窗口的文件，同一目录只订阅一次，不依赖笔记区是否打开。
 fn apply_extra_watches(
   watcher: &mut RecommendedWatcher,
-  root: Option<&Path>,
   extra_dirs: &mut HashSet<PathBuf>,
   files: &HashSet<PathBuf>,
 ) {
   let mut desired: HashSet<PathBuf> = HashSet::new();
   for file in files {
     let Some(parent) = file.parent() else { continue };
-    if root.is_some_and(|root| path_is_under(parent, root)) {
-      continue;
-    }
     let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
     desired.insert(parent);
   }
@@ -307,15 +331,7 @@ fn canonical_files(paths: Vec<String>) -> HashSet<PathBuf> {
     .collect()
 }
 
-pub fn start(app: AppHandle, root: Option<PathBuf>) -> Result<(), String> {
-  stop();
-  let root = match root {
-    Some(root) if !root.as_os_str().is_empty() => Some(
-      std::fs::canonicalize(&root)
-        .map_err(|error| format!("笔记区不可访问：{error}"))?,
-    ),
-    _ => None,
-  };
+fn create_watch(app: AppHandle, root: Option<PathBuf>) -> Result<ActiveWatch, String> {
   let (tx, rx) = mpsc::channel();
   let mut watcher = notify::recommended_watcher(move |result| {
     let _ = tx.send(result);
@@ -327,67 +343,62 @@ pub fn start(app: AppHandle, root: Option<PathBuf>) -> Result<(), String> {
       .map_err(|error| format!("监听笔记区失败：{error}"))?;
   }
 
-  let extra_files = match PENDING_EXTRA.lock() {
-    Ok(guard) => guard.clone().unwrap_or_default(),
-    Err(_) => HashSet::new(),
-  };
-  let mut extra_dirs: HashSet<PathBuf> = HashSet::new();
-  apply_extra_watches(&mut watcher, root.as_deref(), &mut extra_dirs, &extra_files);
-
-  let shared_extra = Arc::new(Mutex::new(extra_files));
+  let extra_files = Subscriptions::default();
   let stop = Arc::new(AtomicBool::new(false));
   let thread_stop = Arc::clone(&stop);
-  let thread_root = root.clone();
-  let thread_extra = Arc::clone(&shared_extra);
-  let handle = thread::Builder::new()
+  let thread_extra = Arc::clone(&extra_files);
+  thread::Builder::new()
     .name("mdynote-file-watch".into())
-    .spawn(move || watch_loop(app, thread_root, rx, thread_stop, thread_extra))
+    .spawn(move || watch_loop(app, root, rx, thread_stop, thread_extra))
     .map_err(|error| format!("启动文件监听线程失败：{error}"))?;
-  let mut guard = ACTIVE.lock().map_err(|_| "监听状态不可用".to_string())?;
-  *guard = Some(ActiveWatch {
-    watcher,
-    stop,
-    handle: Some(handle),
-    root,
-    extra_files: shared_extra,
-    extra_dirs,
-  });
-  Ok(())
+  Ok(ActiveWatch { watcher, stop, extra_files, extra_dirs: HashSet::new() })
 }
 
-/// 更新需要监听的外部文件（打开的独立文件标签）。路径是绝对路径。
-pub fn set_external_files(paths: Vec<String>) -> Result<(), String> {
-  let files = canonical_files(paths);
-  if let Ok(mut pending) = PENDING_EXTRA.lock() {
-    *pending = Some(files.clone());
-  }
-  let mut guard = ACTIVE.lock().map_err(|_| "监听状态不可用".to_string())?;
-  let Some(active) = guard.as_mut() else {
-    return Ok(());
-  };
-  apply_extra_watches(
-    &mut active.watcher,
-    active.root.as_deref(),
-    &mut active.extra_dirs,
-    &files,
-  );
-  if let Ok(mut shared) = active.extra_files.lock() {
-    *shared = files;
+pub fn start(app: AppHandle, root: String) -> Result<(), String> {
+  let mut guard = NOTEBOOK.lock().map_err(|_| "监听状态不可用")?;
+  *guard = None;
+  if !root.trim().is_empty() {
+    let root = std::fs::canonicalize(root).map_err(|error| format!("笔记区不可访问：{error}"))?;
+    *guard = Some(create_watch(app, Some(root))?);
   }
   Ok(())
 }
 
 pub fn stop() {
-  let active = match ACTIVE.lock() {
-    Ok(mut guard) => guard.take(),
-    Err(_) => None,
+  if let Ok(mut guard) = NOTEBOOK.lock() {
+    *guard = None;
+  }
+}
+
+pub fn set_external_files(app: &AppHandle, label: &str, paths: Vec<String>) -> Result<(), String> {
+  if !matches!(label, MAIN | FILES) {
+    return Err("未知窗口".into());
+  }
+  let files = canonical_files(paths);
+  let mut guard = EXTERNAL.lock().map_err(|_| "监听状态不可用")?;
+  if guard.is_none() && !files.is_empty() {
+    *guard = Some(create_watch(app.clone(), None)?);
+  }
+  let Some(active) = guard.as_mut() else { return Ok(()) };
+  let merged = {
+    let mut subscriptions = active.extra_files.lock().map_err(|_| "监听状态不可用")?;
+    subscriptions.set(label, files);
+    subscriptions.merged()
   };
-  if let Some(mut active) = active {
-    active.stop.store(true, Ordering::Relaxed);
-    drop(active.watcher);
-    if let Some(handle) = active.handle.take() {
-      let _ = handle.join();
-    }
+  if merged.is_empty() {
+    *guard = None;
+  } else {
+    apply_extra_watches(&mut active.watcher, &mut active.extra_dirs, &merged);
+  }
+  Ok(())
+}
+
+pub fn closed(app: &AppHandle, label: &str) {
+  if label == MAIN {
+    stop();
+  }
+  if let Err(error) = set_external_files(app, label, Vec::new()) {
+    log::warn!("清理窗口文件监听失败：{error}");
   }
 }
 
@@ -395,6 +406,24 @@ pub fn stop() {
 mod tests {
   use super::*;
   use notify::event::{DataChange, ModifyKind};
+
+  #[test]
+  fn subscriptions_merge_and_close_independently() {
+    let mut files = ExternalFiles::default();
+    let shared = PathBuf::from(r"C:\笔记.md");
+    let main = PathBuf::from(r"C:\main.txt");
+    let external = PathBuf::from(r"D:\external.md");
+    files.set(FILES, HashSet::from([shared.clone(), external.clone()]));
+    files.set(MAIN, HashSet::from([shared.clone(), main.clone()]));
+    assert_eq!(files.merged(), HashSet::from([shared.clone(), main.clone(), external.clone()]));
+    files.set(MAIN, HashSet::new());
+    assert_eq!(files.merged(), HashSet::from([shared, external]));
+    files.set(MAIN, HashSet::from([main.clone()]));
+    files.set(FILES, HashSet::new());
+    assert_eq!(files.merged(), HashSet::from([main]));
+    files.set(MAIN, HashSet::new());
+    assert!(files.merged().is_empty());
+  }
 
   #[test]
   fn ignores_metadata_and_image_events_but_keeps_visible_paths() {
@@ -420,6 +449,17 @@ mod tests {
     let renamed = Event::new(EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::To)))
       .add_path(PathBuf::from("/notes/a.md"));
     assert_eq!(event_flags(&renamed, Some(root), &extra), (true, vec![]));
+  }
+
+  #[test]
+  fn conflict_events_include_shared_config_but_not_normal_metadata() {
+    let root = Path::new("/notes");
+    let check = |name| conflict_arrived(&Event::new(EventKind::Create(notify::event::CreateKind::Any))
+      .add_path(root.join(name)), Some(root));
+    assert!(check(".mdynote/sync/meta.sync-conflict-20261222-183000-ABCDEFG.yaml"));
+    assert!(check("docs/a.sync-conflict-20261222-183000-ABCDEFG.md"));
+    assert!(!check(".mdynote/sync/meta.yaml"));
+    assert!(!check(".mdynote/local/ui-state.json"));
   }
 
   #[test]

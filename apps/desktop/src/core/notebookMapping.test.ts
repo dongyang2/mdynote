@@ -1,5 +1,31 @@
 import { describe, expect, it } from 'vitest'
-import { entryToItem, notebookItems, notebookItemsWithMeta } from './notebookMapping'
+import {
+  applyNoteContentHash,
+  entryToItem,
+  needsMetaWrite,
+  notebookItems,
+  notebookItemsWithMeta,
+} from './notebookMapping'
+
+it('扫描排序和磁盘时间变化不写 meta，路径、增删、ID 和内容指纹变化才写', () => {
+  const a = { path: 'a.md', id: '1', created: '2020', modified: '2021' }
+  const b = { ...a, path: 'b.md', id: '2' }
+  const before = { version: 1 as const, update: 0, notes: [a, b], folders: [] }
+  expect(needsMetaWrite(before, { ...before, notes: [b, { ...a, modified: '2026' }] })).toBe(false)
+  expect(needsMetaWrite(before, { ...before, notes: [b, { ...a, path: 'c.md' }] })).toBe(true)
+  expect(needsMetaWrite(before, { ...before, notes: [b, { ...a, id: '3' }] })).toBe(true)
+  expect(needsMetaWrite(before, { ...before, notes: [a] })).toBe(true)
+  expect(needsMetaWrite(before, { ...before, notes: [b, { ...a, contentHash: 'h1' }] })).toBe(true)
+  expect(needsMetaWrite(before, { ...before, update: 5 })).toBe(true)
+  expect(needsMetaWrite(before, { ...before, folders: [{ ...a, path: 'new' }] })).toBe(true)
+})
+
+it('内容 hash 不变不推进 modified，hash 改变或未知时按规则处理', () => {
+  const item = { path: 'a.md', kind: 'note' as const, title: 'A', created: 'c', modified: 'm', contentHash: 'h1' }
+  expect(applyNoteContentHash(item, 'h1', 'h1', 'now')).toMatchObject({ modified: 'm', contentHash: 'h1' })
+  expect(applyNoteContentHash(item, 'h1', 'h2', 'now')).toMatchObject({ modified: 'now', contentHash: 'h2' })
+  expect(applyNoteContentHash(item, undefined, 'h2', 'now')).toMatchObject({ modified: 'm', contentHash: 'h2' })
+})
 import type { NotebookData } from './notebook'
 
 const data: NotebookData = {
@@ -76,21 +102,56 @@ describe('notebookItemsWithMeta', () => {
       ],
     }
     const result = notebookItemsWithMeta(data, {
-      version: 1,
+      version: 1, update: 0,
       folders: [],
       notes: [
         {
           path: '随笔/第一篇.md',
           created: '2019-03-14',
           modified: '2019-03-15T00:00:00Z',
+          contentHash: 'hash-first',
           title: '旧标题',
         },
       ],
     })
     expect(result.items[0].created).toBe('2019-03-14T00:00:00+08:00')
+    expect(result.items[0].modified).toBe('2019-03-15T08:00:00+08:00')
+    expect(result.items[0].contentHash).toBe('hash-first')
     expect(result.items[0].title).toBe('旧标题')
     expect(result.items[1].title).toBe('0000.txt')
+    expect(result.items[1].contentHash).toBeUndefined()
+    expect(result.meta.notes[0].contentHash).toBe('hash-first')
+    expect(result.meta.notes[1].contentHash).toBeUndefined()
     expect(result.meta.notes).toHaveLength(2)
+    expect(result.meta.update).toBeGreaterThan(0)
+  })
+
+  it('adopts a newer header modified into meta, and keeps headerModified on items', () => {
+    const entry = {
+      path: 'a.md',
+      name: 'a.md',
+      title: 'A',
+      kind: 'note' as const,
+      headerModified: '2026-12-25T14:00:00+08:00',
+      created: Date.UTC(2026, 11, 25),
+      modified: Date.UTC(2026, 11, 25),
+    }
+    expect(entryToItem(entry).headerModified).toBe('2026-12-25T14:00:00+08:00')
+    const result = notebookItemsWithMeta(
+      { root: 'root', name: 'root', entries: [entry] },
+      {
+        version: 1, update: 0, folders: [],
+        notes: [{
+          path: 'a.md',
+          title: 'A',
+          created: '2026-12-25T13:00:00+08:00',
+          modified: '2026-12-25T13:00:00+08:00',
+        }],
+      },
+    )
+    expect(result.items[0].modified).toBe('2026-12-25T14:00:00+08:00')
+    expect(result.meta.notes[0].modified).toBe('2026-12-25T14:00:00+08:00')
+    expect(result.meta.update).toBeGreaterThan(0)
   })
 })
 
@@ -111,7 +172,7 @@ describe('unsupported files', () => {
       ],
     }
     const result = notebookItemsWithMeta(data, {
-      version: 1,
+      version: 1, update: 0,
       folders: [],
       notes: [],
     })
@@ -142,7 +203,7 @@ describe('stable IDs', () => {
       ],
     }
     const result = notebookItemsWithMeta(data, {
-      version: 1,
+      version: 1, update: 0,
       folders: [],
       notes: [
         {
@@ -179,7 +240,7 @@ describe('stable IDs', () => {
       ],
     }
     const result = notebookItemsWithMeta(data, {
-      version: 1,
+      version: 1, update: 0,
       folders: [
         {
           id: 'folder-1',
@@ -212,7 +273,7 @@ describe('stable IDs', () => {
       ],
     }
     const result = notebookItemsWithMeta(data, {
-      version: 1,
+      version: 1, update: 0,
       folders: [
         {
           id: 'folder-1',

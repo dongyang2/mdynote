@@ -51,6 +51,8 @@ function stubInvoke() {
         return null
       case 'read_note':
         return BODIES[String(args?.path)] ?? ''
+      case 'note_hash_text':
+        return `hash-${String(args?.content ?? '').length}`
       default:
         return null
     }
@@ -162,6 +164,9 @@ describe('安卓全局搜索', () => {
     const editor = document.querySelector('.mdynote-prosemirror')
     expect(editor?.textContent ?? '').toContain('红烧肉')
     expect(document.querySelectorAll('.search-hit').length).toBeGreaterThan(0)
+    // 搜索跳转只读浏览态：不进编辑态（不出工具栏、编辑器不聚焦）
+    expect(document.querySelector('.mobile-editor-toolbar')).toBeNull()
+    expect(document.activeElement?.className ?? '').not.toContain('ProseMirror')
     const readPaths = invokeMock.mock.calls
       .filter((call) => call[0] === 'read_note')
       .map((call) => String((call[1] as { path?: string } | undefined)?.path))

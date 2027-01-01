@@ -533,6 +533,7 @@ def build_config(migration: Migration) -> dict:
         }
     return {
         "version": 1,
+        "update": int(datetime.now().timestamp() * 1000),
         "images": [records[key] for key in sorted(records)],
     }
 

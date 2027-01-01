@@ -25,6 +25,9 @@
 
 编辑器默认 `setEditable(false)`，处于**浏览态**；用户点一下编辑区才进**编辑态**（同时把光标放到点到的位置、弹出输入法）。
 
+> 搜索相关的行为按这条规矩定：**全局搜索跳转、笔记内查找/替换都是浏览态行为**——只滚动 + 高亮，不 focus 编辑器、
+> 不 `setEditing(true)`；点进笔记/跳完匹配会把还开着的输入框 blur 掉（收起键盘），不让键盘/工具栏把阅读区挤成一小条。
+
 | | 浏览态（默认） | 编辑态 |
 | --- | --- | --- |
 | 点正文 | 进编辑态 | 移动光标 |
@@ -37,6 +40,9 @@
 
 - **不要在任何「显示内容」的操作里 `focus()`**。大纲跳转、打开笔记、翻目录都只滚动，一旦 focus 就会顶出输入法，把阅读打断。
 - **打开抽屉 = 自动退出编辑态**（`setEditing(false)`），这样关掉抽屉后手势和浏览行为一致。
+- **点标题栏或编辑工具栏的空白处 → 退出编辑态、回到浏览态**（同时收起键盘）：顶栏那一行和 `EditorToolbar` 栏子都挂了
+  `onClick`，点在 `button/input/select/textarea/a` 上不处理（各管各的），其余（空白、标题文字、padding 区）就
+  `setEditing(false)`（编辑态 effect 里本来就会 `editor.commands.blur()`，键盘跟着收）；工具栏用 `onDismissEditing` 回调。
 - 编辑态是「一次性」的：离开这篇笔记、开抽屉时都会退回浏览态。不要把它做成持久状态。
 - **大纲跳转用瞬时滚动 + 顶栏偏移**：不用 `scrollIntoView({ block: 'start' })`——它会把标题顶到视口最上面，正好被 sticky 顶栏盖住（用户反馈「跳得偏高，要手动往下滑一点」）。现在按 `topBarRef.offsetHeight + 12` 算出目标位置再 `window.scrollTo`。平滑滚动也去掉了：长文档要好几秒，还会被关抽屉的重渲染打断。
 - **`history.scrollRestoration` 必须是 `'manual'`**（`MobileApp` 挂载时设置）。关抽屉走的是 `history.back()`，浏览器默认会在历史回退时恢复当时的滚动位置，于是大纲刚跳过去就被拉回原处——这个坑查了很久，别再动它。
@@ -155,16 +161,21 @@ R17 实测（`window.__mdynoteBootTimings` 里各阶段的 `performance.now()` �
 `core/meta.ts` + `core/time.ts`（`loadNotebookMeta` / `saveNotebookMeta` / `normalizeBeijingInstant`）。
 
 - **安卓扫描拿不到文件时间**：Rust 的 SAF `walk` 里 `created/modified` 都是 0。所以合并时：
-  - 条目在 meta 里有记录 → 用 meta 的 `created`；`modified` 只有扫描出真实时间（>0）才更新，否则沿用 meta；
-  - 新条目 → `created = 现在`；
+  - 条目在 meta 里有记录 → 沿用 meta 的 `created`、`modified`，以及笔记的 `contentHash`；
+  - 新条目 → `created = 现在`，`modified` 也以现在初始化；
   - 附件（kind=file）不进 meta（和桌面端一致），时间留 0。
 - 匹配规则和桌面端一致：**id 优先、路径兜底**；笔记的 id 来自 frontmatter，文件夹 id 安卓读不到，
   所以从旧 meta 里**保留**（下次桌面写回也不会丢）。
 - 合并后把规范化过的 meta 写回（和桌面端 open 时一样）；每次 `refresh()` 先 flush 内存里的 meta，
   再整份读回，避免旧文件把刚更新的时间盖掉。
-- 保存笔记：`modified = 现在`，写进内存后 2 秒防抖落盘；切后台/退出时补写。
+- 保存笔记：对 `frontmatter + 正文` 算规范化内容 hash（行尾统一，且忽略 frontmatter 的 `modified` 字段），只有旧 `contentHash` 存在且变化时
+  才推进 `modified`；行尾差异不推进。同时把新的 `modified` 写进笔记 frontmatter，2 秒防抖落盘，切后台/退出时补写。
+  旧记录没有 `contentHash` 时，`openNote` 会先补指纹但不改 `modified`。新笔记创建时同时写入 `id` 和 `modified`。
+- meta 顶层 `update`（Unix 毫秒）是 meta 自身的版本时间：entries 实际变化时推进；安卓保存内容、重命名/移动、增删笔记/文件夹、`contentHash` 回填、外部路径 remap 等都会更新它。
+- 桌面端的 meta.yaml 冲突按顶层 `update` 直接取整份最新版本，自动丢弃冲突副本，不询问用户；`update` 缺失/相等时回退文件 mtime。
 - 重命名/移动：`remapMetaPaths`（目录下条目一起改）；删除：`removeMetaPath`（连带子孙）。
 - 排序（创建/修改时间）用的是合并后的毫秒值 —— 以前安卓 `created/modified = 0`，按时间排是乱的。
+- 扫描会读出笔记头里的 `modified`；如果它比 meta 新，合并时采用较新的时间。
 
 ## 不支持的格式：照样显示，点开会提示
 
@@ -190,12 +201,39 @@ R17 实测（`window.__mdynoteBootTimings` 里各阶段的 `performance.now()` �
 `OnBackPressedCallback`，调 JS `window.__mdynoteHandleBack()`：
 - 有弹窗时：`confirm` 形态只吞掉返回（不关，也不退出）；`info` / `confirm-cancel` 关闭它（= 忽略 / 取消）；
 - 没有弹窗时：先问 `window.__mdynoteHandleTreeBack()`（`NoteTree` 的长按菜单/重命名对话框开着就关掉）；
-- 再关抽屉；都没有就返回 `false`，由系统退出。
+- 再关查找条（`findOpen`）；**再退编辑态（`editing` → `setEditing(false)`，回到浏览态）**；再关抽屉；都没有就返回 `false`，由系统退出。
+- 注意：**输入法显示时，第一次返回键是被系统/输入法拿去收键盘**，Activity 收不到这次事件（Android 平台行为），
+  所以「编辑态 + 键盘开着」要按两次：第一次收键盘，第二次退到浏览态；键盘已经收起时（编辑态但没键盘）一次就退。
 弹窗/抽屉仍会压 history 记录，但只用于自己 `history.back()` 清理（`ownBackPops` 计数避免误关新弹窗）。
 
 框架侧盘点：Tauri 核心**不带**提示 UI；官方 `plugin-dialog` 只给原生弹窗（`message` / `ask` / `confirm`，系统样式、
 `message` 也要点确定，不能自动消失、不能套主题色），`plugin-notification` 是系统通知栏；本项目都没装
 （只装了 log / clipboard-manager / android-fs）。桌面端用的 antd `message` 在 WebView 77 上 CSS 不兼容，所以移动端自己写。
+
+## 笔记内查找 / 替换（顶栏放大镜，`MobileFindBar`）
+
+入口在顶栏「大纲」图标左边（`aria-label="查找"`），笔记打开时（浏览态 / 编辑态都）可见；点一下标题栏下面
+展开查找条，再点一下（或关闭按钮 / 安卓返回键）收起。
+
+**复用桌面端逻辑（和 `shell/FindBar` 行为一致）**：
+- `core/find.ts`：`findInDocument`（正文文字 + 公式 LaTeX，不匹配 Markdown 标记）、
+  `pickFindMatchIndex`（从当前光标/选区找下一个/上一个，到这绕回）、`selectFindMatch`（设选区 + 把匹配本身滚到视口 35%）；
+- `SearchHighlight` 扩展：`setSearchHighlights(matches, current)` / `clearSearchHighlights()` + `.search-hit` / `.search-hit-current` 样式；
+- 替换逻辑照桌面 `replaceMarkdown` 移植（单处从当前光标往后找、全部替换倒序删改；公式内匹配不替换，弹 info 提示）。
+- 不能复用的只有桌面 `FindBar` 的 antd UI（WebView 77 上失效）和 `mode='plain'` 那一路（手机 .txt 也走 TipTap）。
+
+**行为**：
+- 输入**只高亮全部匹配、不自动跳**（和桌面一致）；计数显示 `0/N`，跳过后显示 `n/N`；Enter = 下一个，Enter（替换框）= 替换；
+- 点下一个/上一个：从当前选区算锚点 → `pickFindMatchIndex` → `setSearchHighlights(matches, next)` → `selectFindMatch` →
+  **把查找框 blur 掉收起键盘**（跳完让匹配区域多看几行；想继续输入再点搜索框）。**不 focus 编辑器、不进编辑态**——
+  查找是浏览态行为（当前匹配靠 `.search-hit-current` 标出）；
+- 从抽屉/列表的搜索框点进笔记时（`openNote` 开头）会把还聚焦着的 input/textarea blur 掉，免得笔记打开了键盘还压在下面；
+- 替换 / 全部替换后重新 `findInDocument` 并清掉「当前」标记；单处替换后光标停在替换文本末尾，再点继续往后；
+- 关闭 / 换笔记 / 卸载时清高亮；换笔记会自动收起查找条（`activePath` 变化 → `setFindOpen(false)`）；
+- 安卓返回键：查找条开着时先关它（`__mdynoteHandleBack` 里在弹窗、文件树菜单之后、抽屉之前）；
+- 布局：查找条做成顶栏里的第二行（顶栏改成 column + 内部 `mobile-topbar-row` 一行），
+  这样它跟顶栏一起 sticky，跳转滚动时不会跑掉；`topBarRef.offsetHeight`（光标可见性 / 大纲跳转）自动把查找条高度算进去。
+- 新增 `mobile/MobileFindBar.test.tsx`（4 条）：只高亮不自动跳 + 下一个/上一个与计数、到头绕回、单处替换与全部替换、公式匹配提示且不改文档 + 关闭清高亮。
 
 ## 编辑工具栏：撤销/重做、占位文字、字色 12 色
 
@@ -222,7 +260,7 @@ R17 实测（`window.__mdynoteBootTimings` 里各阶段的 `performance.now()` �
 创建细节：
 - `createEntry` 按 `createKind` 走 `create_note` / `create_folder`；
 - 名称校验：非空、不能是 `.` / `..`、不能含 `/ \ : * ? " < > |`；
-- **新建时直接写稳定 ID**：文件夹写 `${path}/.mdynote-id`（`newStableId()`），笔记写 frontmatter `id`（`withFrontmatterId('', id)`）——
+- **新建时直接写稳定 ID 和 modified**：文件夹写 `${path}/.mdynote-id`（`newStableId()`），笔记写 frontmatter `id` + `modified`（`withFrontmatterId` + `withFrontmatterModified`）——
   和桌面端 `ensureNoteIds` / `.mdynote-id` 一个格式，外部移动检测才认得出；
 - 新建笔记后自动打开；新建文件夹后如果父目录是折叠的会把它展开。
 
@@ -246,12 +284,12 @@ R17 实测（`window.__mdynoteBootTimings` 里各阶段的 `performance.now()` �
   （`SearchHighlight` 扩展本来就在 `createExtensions` 里）。`selectFindMatch` 现在用 `coordsAtPos` 把**匹配本身**
   滚到视口 35% 处，不再用 `element.scrollIntoView` 滚父元素——父元素可能很高（手机上一个 2500px 的段落，
   「整段居中」会把匹配甩到视口上方 383px，用户看到的就是「搜索了但没跳转/没光标」）；
-  手机端 `jumpToSearchMatch` 还要把光标落到匹配处（用户反馈「无光标跳转」）：`setEditing(true)` → 等 `setEditable`
-  生效 → 先 `focus()` → **延迟 80ms** 再 `setTextSelection({from,to})` + 重滚一次。顺序不能反：
-  ①非可编辑时 focus 不上（activeElement 还是 BODY）；②「先设选区再 focus」会被 WebView 把光标放回文首
-  （实测选区丢、滚动回 14px）；③`focus().setTextSelection()` 放在同一帧也不稳，安卓 focus 事件后 DOM 光标会被重置。
-  实测最终：选区=关键词、编辑器聚焦、滚动让匹配落在视口 35%（实测 top 247 / 视口 704）、进入编辑态（工具栏可见）。
-  桌面端 find 栏也用同一个 `selectFindMatch`（只改滚动到匹配本身）。
+  手机端 `jumpToSearchMatch` **只读浏览态**：`setSearchHighlights(hits, 0)` + `selectFindMatch`，**不 focus、不进编辑态**
+  （用户反馈：搜索进入编辑态 → 工具栏+输入法顶上来，能看到的内容只剩一小条；而且「不要在显示内容的操作里 focus」
+  本来就是浏览态那条最重要的规矩）。想编辑点一下正文即可，和普通打开一致。以前为了「看到光标」做过的
+  `setEditing(true)` + focus 那套已经移除。
+  另外 `openNote` 开头会 blur 还聚焦着的搜索框（抽屉/整屏列表里那个），避免笔记都开了键盘还压在下面。
+  桌面端 find 栏也用同一个 `selectFindMatch`（只改滚动到匹配本身），桌面端的 FindBar 本身就是查完把焦点留输入框。
 
 **不能直接复用的部分**：
 - 桌面的 `GlobalSearchModal` 是 antd `Modal` + `Input`，WebView 77 上 antd 6 样式整片失效 → 自己写列表；
@@ -267,7 +305,8 @@ R17 实测（`window.__mdynoteBootTimings` 里各阶段的 `performance.now()` �
 - `refresh()`（回前台）和换区 → `invalidateSearchIndex()` 整份作废（外部设备可能改过正文）。
 
 **结果行**：标题/路径命中 badge「标题」；正文命中 badge「正文」+ snippet（高亮片段由 `searchWorkspace` 给）。
-点正文命中 → `openNote(entry, { searchQuery })`；标题/路径命中 → 普通打开。
+点正文命中 → `openNote(entry, { searchQuery })`：**浏览态**打开、滚到匹配、`.search-hit-current` 高亮，不进编辑态；
+标题/路径命中 → 普通打开（同样浏览态）；两种都会先把搜索框的键盘收掉（`openNote` 里 blur）。
 上限：标题命中全部列（不设限），正文命中取 `searchWorkspace` 的 40 条。
 
 ## 新建/重命名/删除/移动：不再整棵目录重扫
@@ -332,7 +371,7 @@ App 之外的改动（文件管理器改名、Syncthing 同步过来的移动）
 ## 图片索引（.mdynote/sync/images.json）
 
 桌面端由 Rust `image_index.rs` 维护；安卓根是 SAF URI，Rust 那套 `std::fs` 用不了，所以新增
-`core/imageIndex.ts` 用 TS 复刻同一套语义（格式完全一致：`{ version, images: [{ id, filename, path, references: [{ note, link }] }] }`），
+`core/imageIndex.ts` 用 TS 复刻同一套语义（格式完全一致：`{ version, update, images: [{ id, filename, path, references: [{ note, link }] }] }`），
 走 `readWorkspaceFile / writeWorkspaceFile`（桌面和 SAF 都能用），内部用 Promise 链串行读改写，
 避免并发互相覆盖。
 
@@ -341,6 +380,7 @@ App 之外的改动（文件管理器改名、Syncthing 同步过来的移动）
   （用图片链接签名做去重，没变就不读写文件）；
 - 重命名 / 移动笔记 → `remapImageNotePaths`（引用里的 note 路径换新，移动时连同 Rust 返回的 `links` 把 link 也换成新的相对链接）；
 - 删除笔记（或目录）→ `removeImageNoteReferences` 删掉对应引用。
+- 顶层 `update` 是 images.json 的版本时间（Unix 毫秒）：register / sync / remap / remove 只有内容实际变化时才写入并推进。桌面端 images.json 冲突按 `update` 取整份最新版本，自动丢弃冲突副本，不弹确认。
 - **关于「复用监听逻辑」**：桌面端那套 `notify` 文件监听（`notebook-fs-changed`）依赖真实文件路径，
   安卓的根是 SAF URI，用不了；所以复用的是同一套「保存时更新引用 / 结构变化时同步」的触发点和同一份索引格式，
   而不是文件监听本身。外部同步进来的内容改动（没有任何本机保存动作）仍要等打开并保存那篇笔记才会刷新引用。

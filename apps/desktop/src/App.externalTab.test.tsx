@@ -115,6 +115,24 @@ afterEach(async () => {
 })
 
 describe('external Markdown tabs', () => {
+  it('未编辑按 Ctrl+S、编辑后撤销再失焦都不写文件', async () => {
+    disk.mtime = 1000
+    disk.hash = 'base'
+    mocks.openTextFile.mockResolvedValue({ path: EXTERNAL_PATH, name: 'external.md', content: EXTERNAL_CONTENT })
+    await mountApp()
+    await openFromMenu()
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    })
+    const editor = container!.querySelector<HTMLElement & { editor: any }>('.mdynote-prosemirror')!.editor
+    await act(async () => {
+      editor.commands.insertContent('临时输入')
+      expect(editor.commands.undo()).toBe(true)
+      window.dispatchEvent(new Event('blur'))
+    })
+    expect(mocks.writeMarkdownFile).not.toHaveBeenCalled()
+  })
+
   it('opens as a tab with outline, stays out of the tree, and saves back to disk', async () => {
     mocks.openTextFile.mockResolvedValue({
       path: EXTERNAL_PATH,

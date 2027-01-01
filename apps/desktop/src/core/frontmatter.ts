@@ -53,3 +53,43 @@ export function withFrontmatterId(text: string, id: string, replace = false): st
     return text
   }
 }
+
+/**
+ * 在 Markdown frontmatter 里写入/更新顶层 modified 时间。
+ * 只改这一行，保留其他字段、顺序、注释和换行风格。
+ */
+export function withFrontmatterModified(text: string, modified: string): string {
+  const bom = text.startsWith('\uFEFF') ? '\uFEFF' : ''
+  const source = bom ? text.slice(1) : text
+  const value = YAML.stringify(modified, { lineWidth: 0 }).trim()
+  const match = /^---(\r?\n)([\s\S]*?)(?:\r?\n)?---((?:\r?\n){1,2}|$)/.exec(source)
+  if (!match) {
+    // 已有但损坏/未闭合的 frontmatter 不追加第二块，避免破坏原文件。
+    if (/^---(?:\r?\n|$)/.test(source)) return text
+    return `${bom}---\nmodified: ${value}\n---\n\n${source}`
+  }
+  const eol = match[1]
+  const header = match[2]
+  const after = match[3]
+  try {
+    const parsed = header.trim() ? YAML.parse(header) : {}
+    if (parsed !== null && (typeof parsed !== 'object' || Array.isArray(parsed))) return text
+  } catch {
+    return text
+  }
+  const lines = header ? header.split(/\r?\n/) : []
+  let replaced = false
+  const next: string[] = []
+  for (const line of lines) {
+    if (/^['"]?modified['"]?\s*:/.test(line)) {
+      if (!replaced) {
+        next.push(`modified: ${value}`)
+        replaced = true
+      }
+      continue
+    }
+    next.push(line)
+  }
+  if (!replaced) next.push(`modified: ${value}`)
+  return `${bom}---${eol}${next.join(eol)}${eol}---${after}${source.slice(match[0].length)}`
+}

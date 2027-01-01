@@ -4,7 +4,7 @@
  * 桌面端由 Rust `src-tauri/src/image_index.rs` 维护；安卓的根是 SAF URI，
  * Rust 那套基于真实路径的 fs 用不了，所以这里用 TS 复刻同一套语义
  * （`readWorkspaceFile` / `writeWorkspaceFile` 在桌面和 SAF 上都能用）。
- * 读写格式与 Rust 完全一致：`{ version, images: [{ id, filename, path, references: [{ note, link }] }] }`。
+ * 读写格式与 Rust 完全一致：`{ version, update, images: [{ id, filename, path, references: [{ note, link }] }] }`。
  */
 import { readWorkspaceFile, writeWorkspaceFile } from './notebook'
 
@@ -27,11 +27,13 @@ export interface ImageRecord {
 
 export interface ImageIndex {
   version: number
+  /** images.json 自身的版本时间，Unix 毫秒。仅在内容变化时推进。 */
+  update: number
   images: ImageRecord[]
 }
 
 export function emptyImageIndex(): ImageIndex {
-  return { version: 1, images: [] }
+  return { version: 1, update: 0, images: [] }
 }
 
 function toStringReferences(value: unknown): ImageReference[] {
@@ -63,7 +65,27 @@ export function normalizeImageIndex(input: unknown): ImageIndex {
     }
   }
   const version = typeof record.version === 'number' && record.version > 0 ? record.version : 1
-  return { version, images }
+  const update =
+    typeof record.update === 'number' && Number.isFinite(record.update) && record.update > 0
+      ? Math.trunc(record.update)
+      : 0
+  return { version, update, images }
+}
+
+export function readImageIndexUpdateFromText(text: string): number | undefined {
+  try {
+    const parsed = JSON.parse(text.replace(/^\uFEFF/, ''))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    const update = (parsed as Record<string, unknown>).update
+    if (typeof update !== 'number' || !Number.isFinite(update) || update <= 0) return undefined
+    return Math.trunc(update)
+  } catch {
+    return undefined
+  }
+}
+
+export function touchImageIndexUpdate(index: ImageIndex, now = Date.now()): ImageIndex {
+  return { ...index, update: Math.max(Math.trunc(now), index.update + 1) }
 }
 
 export async function loadImageIndex(root: string): Promise<ImageIndex> {
@@ -165,10 +187,15 @@ function serialize<T>(task: () => Promise<T>): Promise<T> {
   return next
 }
 
-function upsertReference(references: ImageReference[], note: string, link: string): void {
+function upsertReference(references: ImageReference[], note: string, link: string): boolean {
   const existing = references.find((item) => item.note === note)
-  if (existing) existing.link = link
-  else references.push({ note, link })
+  if (existing) {
+    if (existing.link === link) return false
+    existing.link = link
+    return true
+  }
+  references.push({ note, link })
+  return true
 }
 
 /** 插图后登记一条记录（对应 Rust 的 image_index::register）。 */
@@ -183,14 +210,22 @@ export function registerImage(
   return serialize(async () => {
     const index = await loadImageIndex(root)
     const record = index.images.find((item) => item.path === workspacePath)
+    let changed = false
     if (record) {
-      record.id = id
-      record.filename = filename
-      upsertReference(record.references, notePath, link)
+      if (record.id !== id) {
+        record.id = id
+        changed = true
+      }
+      if (record.filename !== filename) {
+        record.filename = filename
+        changed = true
+      }
+      if (upsertReference(record.references, notePath, link)) changed = true
     } else {
       index.images.push({ id, filename, path: workspacePath, references: [{ note: notePath, link }] })
+      changed = true
     }
-    await saveImageIndex(root, index)
+    if (changed) await saveImageIndex(root, touchImageIndexUpdate(index))
   })
 }
 
@@ -224,7 +259,7 @@ export function syncImageReferences(
         changed = true
       }
     }
-    if (changed) await saveImageIndex(root, index)
+    if (changed) await saveImageIndex(root, touchImageIndexUpdate(index))
     return changed
   })
 }
@@ -260,7 +295,7 @@ export function remapImageNotesBatch(root: string, notes: ImageNoteMove[]): Prom
         }
       }
     }
-    if (changed) await saveImageIndex(root, index)
+    if (changed) await saveImageIndex(root, touchImageIndexUpdate(index))
   })
 }
 
@@ -295,12 +330,13 @@ export function remapImageNotePaths(
           reference.note = to + reference.note.slice(from.length)
           changed = true
         }
-        if (next?.newLink && reference.note === to) {
+        if (next?.newLink && reference.note === to && reference.link !== next.newLink) {
           reference.link = next.newLink
+          changed = true
         }
       }
     }
-    if (changed) await saveImageIndex(root, index)
+    if (changed) await saveImageIndex(root, touchImageIndexUpdate(index))
   })
 }
 
@@ -317,6 +353,6 @@ export function removeImageNoteReferences(root: string, path: string): Promise<v
       )
       if (record.references.length !== before) changed = true
     }
-    if (changed) await saveImageIndex(root, index)
+    if (changed) await saveImageIndex(root, touchImageIndexUpdate(index))
   })
 }

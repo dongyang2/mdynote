@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { joinFrontmatter, splitFrontmatter, withFrontmatterId } from '../core/frontmatter'
+import { joinFrontmatter, splitFrontmatter, withFrontmatterId, withFrontmatterModified } from '../core/frontmatter'
 
 describe('frontmatter', () => {
   it('解析 title 和未知字段', () => {
@@ -47,5 +47,46 @@ describe('withFrontmatterId', () => {
   it('does not overwrite an existing id', () => {
     const text = '---\nid: old\n---\n\n正文\n'
     expect(withFrontmatterId(text, 'new')).toBe(text)
+  })
+})
+
+describe('withFrontmatterModified', () => {
+  it('adds modified while preserving fields and comments', () => {
+    const text = '---\ntitle: demo # 保留注释\ntags:\n  - a\n---\n\n正文\n'
+    const next = withFrontmatterModified(text, '2026-12-25T13:27:43+08:00')
+    expect(next).toContain('title: demo # 保留注释')
+    const parsed = splitFrontmatter(next)
+    expect(parsed.data.modified).toBe('2026-12-25T13:27:43+08:00')
+    expect(parsed.data.tags).toEqual(['a'])
+    expect(parsed.body).toBe('正文\n')
+  })
+
+  it('updates an existing modified and keeps a single field', () => {
+    const text = '---\nmodified: 2026-01-01T00:00:00+08:00\nid: x\n---\n\n正文\n'
+    const next = withFrontmatterModified(text, '2026-12-25T13:27:43+08:00')
+    expect(next.match(/^modified:/gm)).toHaveLength(1)
+    expect(splitFrontmatter(next).data.modified).toBe('2026-12-25T13:27:43+08:00')
+    expect(splitFrontmatter(next).data.id).toBe('x')
+  })
+
+  it('creates frontmatter when absent and leaves malformed frontmatter alone', () => {
+    expect(withFrontmatterModified('# 标题\n', '2026-12-25T13:27:43+08:00')).toBe(
+      '---\nmodified: 2026-12-25T13:27:43+08:00\n---\n\n# 标题\n',
+    )
+    const malformed = '---\ntitle: [\n---\n正文\n'
+    expect(withFrontmatterModified(malformed, '2026-12-25T13:27:43+08:00')).toBe(malformed)
+  })
+
+  it('handles empty frontmatter', () => {
+    const next = withFrontmatterModified('---\n---\n\n正文\n', '2026-12-25T13:27:43+08:00')
+    expect(splitFrontmatter(next).data.modified).toBe('2026-12-25T13:27:43+08:00')
+    expect(splitFrontmatter(next).body).toBe('正文\n')
+  })
+
+  it('keeps CRLF and BOM', () => {
+    const text = '\uFEFF---\r\ntitle: a\r\n---\r\n\r\n正文'
+    const next = withFrontmatterModified(text, '2026-12-25T13:27:43+08:00')
+    expect(next.startsWith('\uFEFF---\r\ntitle: a\r\nmodified:')).toBe(true)
+    expect(next).toContain('---\r\n\r\n正文')
   })
 })

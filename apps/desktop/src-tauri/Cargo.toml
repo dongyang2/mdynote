@@ -1,6 +1,6 @@
 [package]
 name = "mdynote"
-version = "0.2.7"
+version = "0.3.0"
 description = "mdynote markdown editor"
 authors = ["you"]
 license = ""
@@ -44,6 +44,10 @@ notify = "8"
 
 # 发布包瘦身：exe 12MB -> 约 8MB。strip 去掉符号，lto + codegen-units=1 减少冗余代码，
 # opt-level="s" 优化体积，panic="abort" 省掉 unwind 表。
+# 修复 Windows 标题栏快速点击后拖不动（tao#1470）；PR tauri-apps/tao#1472，等上游发布可删。
+[patch.crates-io]
+tao = { path = "vendor/tao" }
+
 [profile.release]
 codegen-units = 1
 lto = true

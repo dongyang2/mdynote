@@ -11,7 +11,7 @@ const data: NotebookData = {
   ],
 }
 const meta = {
-  version: 1 as const,
+  version: 1 as const, update: 0,
   folders: [
     { id: 'folder-1', path: '电子产品', created: '', modified: '' },
   ],

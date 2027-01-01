@@ -32,6 +32,7 @@ export interface ExternalTabsSession {
 }
 
 const EXTERNAL_TABS_KEY = 'mdynote.externalTabs.v1'
+const FILES_WINDOW_TABS_KEY = 'mdynote.filesWindowTabs.v1'
 const LEGACY_EXTERNAL_TABS_KEY = 'mnote.externalTabs.v1'
 
 /**
@@ -136,11 +137,11 @@ export function externalTitleFor(
   return name.replace(/\.[^.]+$/, '') || name
 }
 
-export function loadExternalTabsSession(): ExternalTabsSession {
+export function loadExternalTabsSession(filesWindow = false): ExternalTabsSession {
   try {
-    const raw =
-      localStorage.getItem(EXTERNAL_TABS_KEY) ??
-      localStorage.getItem(LEGACY_EXTERNAL_TABS_KEY)
+    const raw = filesWindow
+      ? localStorage.getItem(FILES_WINDOW_TABS_KEY)
+      : localStorage.getItem(EXTERNAL_TABS_KEY) ?? localStorage.getItem(LEGACY_EXTERNAL_TABS_KEY)
     if (!raw) return { paths: [], active: '' }
     const parsed = JSON.parse(raw) as { paths?: unknown; active?: unknown }
     const paths = Array.isArray(parsed.paths)
@@ -163,10 +164,10 @@ export function loadExternalTabsSession(): ExternalTabsSession {
   }
 }
 
-export function saveExternalTabsSession(session: ExternalTabsSession): void {
+export function saveExternalTabsSession(session: ExternalTabsSession, filesWindow = false): void {
   try {
     localStorage.setItem(
-      EXTERNAL_TABS_KEY,
+      filesWindow ? FILES_WINDOW_TABS_KEY : EXTERNAL_TABS_KEY,
       JSON.stringify({ version: 1, ...session }),
     )
   } catch {

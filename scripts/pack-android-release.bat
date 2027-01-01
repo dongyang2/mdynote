@@ -3,7 +3,7 @@ rem Build a signed RELEASE APK for the phone (arm64 only) and copy it to
 rem   apps\desktop\src-tauri\target\release\bundle\android\mdynote_<version>_arm64-release.apk
 rem
 rem Signing: with the local Android debug keystore (decision "A", 2026-12-13):
-rem   %USERPROFILE%\.android\debug.keystore, alias androiddebugkey, store/key pass "android"
+rem   %ANDROID_USER_HOME%\debug.keystore, alias androiddebugkey, store/key pass "android"
 rem Release package id is com.mdynote.desktop (debug builds carry the .debug suffix),
 rem so it installs next to the debug app, not over it.
 rem
@@ -95,7 +95,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-set "KS=%USERPROFILE%\.android\debug.keystore"
+set "KS=%ANDROID_USER_HOME%\debug.keystore"
 if not exist "%KS%" (
   echo [error] Debug keystore not found: %KS%
   exit /b 1

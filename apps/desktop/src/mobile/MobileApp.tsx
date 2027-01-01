@@ -9,7 +9,7 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { EditorContent, useEditor } from '@tiptap/react'
 import { invoke } from '@tauri-apps/api/core'
-import { MenuOutlined, ProfileOutlined } from '@ant-design/icons'
+import { MenuOutlined, ProfileOutlined, SearchOutlined } from '@ant-design/icons'
 import { createExtensions } from '../editor/extensions'
 import { readEditorState } from '../editor/editorState'
 import type { HeadingInfo } from '../editor/editorState'
@@ -21,15 +21,20 @@ import {
   removeImageNoteReferences,
   syncImageReferences,
 } from '../core/imageIndex'
-import { writeNote, writeWorkspaceFile } from '../core/notebook'
-import { withFrontmatterId } from '../core/frontmatter'
+import { hashNoteText, writeNote, writeWorkspaceFile } from '../core/notebook'
+import { withFrontmatterId, withFrontmatterModified } from '../core/frontmatter'
 import { newStableId } from '../core/ids'
 import { emptyMobileUiState, loadMobileUiState, saveMobileUiState } from './mobileUiState'
 import type { MobileUiState } from './mobileUiState'
 import { emptyMeta, loadNotebookMeta, saveNotebookMeta } from '../core/meta'
 import type { NotebookMeta } from '../core/meta'
 import { beijingInstant } from '../core/time'
-import { mergeEntriesWithMeta, remapMetaPaths, removeMetaPath, touchMetaNote } from './mobileMeta'
+import {
+  mergeEntriesWithMeta,
+  remapMetaPaths,
+  removeMetaPath,
+  updateMetaNoteContent,
+} from './mobileMeta'
 import { computeStablePathMoves } from '../core/pathMoves'
 import {
   applyExternalPathMoves,
@@ -43,6 +48,7 @@ import SwipeDrawer from './SwipeDrawer'
 import { SortSheet, SortTrigger } from './SortMenu'
 import EditorToolbar from './EditorToolbar'
 import NoticeDialog, { type NoticeDialogSpec } from './NoticeDialog'
+import MobileFindBar from './MobileFindBar'
 import { DEFAULT_SORT } from './sort'
 import {
   isWelcomePath,
@@ -102,6 +108,8 @@ interface Entry {
   title: string
   kind: string
   id: string | null
+  /** Markdown frontmatter 里的 modified；旧笔记可能没有。 */
+  headerModified?: string | null
   /** Rust 扫描返回的毫秒时间戳，排序要用 */
   created: number
   modified: number
@@ -316,12 +324,10 @@ export default function MobileApp() {
   // 新建到哪里（'' = 根目录）。文件夹行菜单里的「新建笔记」会把它设成该文件夹。
   const [createParent, setCreateParent] = useState('')
   const [query, setQuery] = useState('')
+  // 笔记内查找条（标题栏下面那条）。入口是顶栏「大纲」左边的放大镜。
+  const [findOpen, setFindOpen] = useState(false)
   // 正文搜索索引：path → 渲染后的纯文本（searchWorkspace 用）。懒加载：只在用户搜索时后台读。
   const [searchVersion, setSearchVersion] = useState(0)
-  // 全局搜索点进来的匹配：等编辑态生效后再 focus + 设选区（见下面的 effect）
-  const [searchJump, setSearchJump] = useState<
-    ReturnType<typeof findInDocument>[number] | null
-  >(null)
   const searchTextRef = useRef<Map<string, string>>(new Map())
   const searchLoadedRef = useRef<Set<string>>(new Set())
   const searchIndexingRef = useRef(false)
@@ -400,6 +406,8 @@ export default function MobileApp() {
   const drawerOpenRef = useRef(false)
   const bootingRef = useRef(true)
   const uiLoadedRef = useRef(false)
+  const findOpenRef = useRef(false)
+  const editingRef = useRef(false)
   // 我们自己调 history.back() 的次数：对应的 popstate 要忽略（用计数而不是布尔，
   // 免得「弹窗刚关、下一个弹窗立刻弹」时把标志清掉，误关新弹窗）
   const ownBackPops = useRef(0)
@@ -440,13 +448,28 @@ export default function MobileApp() {
     dirtySinceRef.current = 0
     const path = activeRef.current
     try {
+      const body = editor.getMarkdown()
+      const metaEntry = metaRef.current.notes.find((note) => note.path === path)
+      const currentModified = metaEntry?.modified || beijingInstant(Date.now())
+      const candidate = withFrontmatterModified(frontmatterRef.current + body, currentModified)
+      const contentHash = await hashNoteText(candidate)
+      const changed =
+        metaEntry?.contentHash !== undefined && metaEntry.contentHash !== contentHash
+      const modified = changed ? beijingInstant(Date.now()) : currentModified
+      const content = withFrontmatterModified(candidate, modified)
       await invoke('write_note', {
         root: rootRef.current,
         path,
-        content: frontmatterRef.current + editor.getMarkdown(),
+        content,
       })
-      // 修改时间写进 meta.yaml（全端共用；自动保存只更新内存，2 秒后落盘）
-      metaRef.current = touchMetaNote(metaRef.current, path, beijingInstant(Date.now()))
+      frontmatterRef.current = splitRawFrontmatter(content).head
+      // 只有规范化 content hash 变化才推进 modified；哈希和正文一起落盘。
+      metaRef.current = updateMetaNoteContent(
+        metaRef.current,
+        path,
+        contentHash,
+        modified,
+      )
       scheduleMetaFlush()
       // 和桌面端保存时一样：笔记里的图片引用变了就同步 images.json
       const root = rootRef.current
@@ -710,6 +733,14 @@ export default function MobileApp() {
   }, [drawerOpen])
 
   useEffect(() => {
+    findOpenRef.current = findOpen
+  }, [findOpen])
+
+  useEffect(() => {
+    editingRef.current = editing
+  }, [editing])
+
+  useEffect(() => {
     const handleBack = () => {
       const current = dialogRef.current
       if (current) {
@@ -725,6 +756,17 @@ export default function MobileApp() {
       const treeBack = (window as unknown as { __mdynoteHandleTreeBack?: () => boolean })
         .__mdynoteHandleTreeBack
       if (treeBack && treeBack()) return true
+      // 笔记内查找条：返回键先关它
+      if (findOpenRef.current) {
+        setFindOpen(false)
+        return true
+      }
+      // 编辑态：返回键退出到浏览态（收起键盘；输入法显示时第一次返回先被系统拿去收键盘，
+      // 再按一次才走到这里——见 mobile/README「返回键」）
+      if (editingRef.current) {
+        setEditing(false)
+        return true
+      }
       if (drawerOpenRef.current) {
         closeDrawer()
         return true
@@ -924,14 +966,20 @@ export default function MobileApp() {
         parent: createParent,
         name,
       })
-      // 新笔记补上 frontmatter 稳定 ID（桌面端 ensureNoteIds 干的事）
+      // 新笔记补上 frontmatter 稳定 ID 和 modified（桌面端做同样的事）
       const noteId = newStableId()
+      const nowMs = Date.now()
+      const modified = beijingInstant(nowMs)
       try {
-        await writeNote(root, created.path, withFrontmatterId('', noteId))
+        await writeNote(
+          root,
+          created.path,
+          withFrontmatterModified(withFrontmatterId('', noteId), modified),
+        )
       } catch {
         /* 写不进去不影响创建 */
       }
-      const noteEntry: Entry = { ...created, id: noteId }
+      const noteEntry: Entry = { ...created, id: noteId, headerModified: modified, modified: nowMs }
       setNewName('')
       setCreating(false)
       setCreateParent('')
@@ -1227,21 +1275,18 @@ export default function MobileApp() {
   }
 
   /**
-   * 跳到正文第一处匹配、高亮、并把光标落在匹配处（全局搜索点进来时用）。
-   * 和桌面端一致要 focus：用户要的是「光标跳转」——不 focus 的话只有高亮，
-   * 选区/光标在未聚焦的编辑器里是不可见的（看起来就像没跳）。
-   * setEditable 下一帧才生效，聚焦放到 rAF 里（和 enterEditing 一样）。
+   * 跳到正文第一处匹配并高亮（全局搜索点进来时用）。
+   *
+   * 只读浏览态：**不 focus、不进编辑态**（搜索是「看内容」的操作，进了编辑态会弹输入法、
+   * 顶出工具栏，能看到的内容就剩一小条——用户反馈）。选区设进编辑器状态、当前匹配用
+   * .search-hit-current 高亮标出；想看光标/编辑点一下正文即可（和普通打开一致）。
    */
   const jumpToSearchMatch = (keyword: string) => {
     if (!editor) return false
     const hits = findInDocument(editor, keyword)
     if (hits.length === 0) return false
-    const hit = hits[0]
     editor.commands.setSearchHighlights(hits, 0)
-    selectFindMatch(editor, hit)
-    // 光标落点交给下面的 effect：编辑器要等 setEditable 生效后才能 focus
-    setSearchJump(hit)
-    setEditing(true)
+    selectFindMatch(editor, hits[0])
     return true
   }
 
@@ -1252,6 +1297,15 @@ export default function MobileApp() {
     if (!editor) return
     // 欢迎页不在笔记区里，没有可读的文件
     if (isWelcomePath(entry.path)) return
+    // 从抽屉/整屏列表的搜索框点进来时，输入框还聚焦着、键盘还开着：打开笔记前先把键盘收掉，
+    // 不然笔记全屏显示时下面还压着一个键盘（用户反馈「能看到的是少部分屏幕」）
+    const activeElement = document.activeElement
+    if (
+      activeElement instanceof HTMLElement &&
+      (activeElement.tagName === 'INPUT' || activeElement.tagName === 'TEXTAREA')
+    ) {
+      activeElement.blur()
+    }
     if (entry.path === activeRef.current) {
       // 已经开着这篇了：从搜索点进来就跳到匹配处，别的什么都不动
       if (options?.searchQuery) jumpToSearchMatch(options.searchQuery)
@@ -1275,6 +1329,22 @@ export default function MobileApp() {
       if (options?.restore) bootTimings['readNoteMs'] = Math.round(performance.now() - readStartedAt)
       const { head, body } = splitRawFrontmatter(raw)
       frontmatterRef.current = head
+      // 旧记录没有内容指纹时补一次，补指纹不改 modified；后续保存才能按 hash 判断。
+      const metaEntry = metaRef.current.notes.find((note) => note.path === entry.path)
+      if (metaEntry && !metaEntry.contentHash) {
+        try {
+          const rawHash = await hashNoteText(raw)
+          metaRef.current = updateMetaNoteContent(
+            metaRef.current,
+            entry.path,
+            rawHash,
+            beijingInstant(Date.now()),
+          )
+          scheduleMetaFlush()
+        } catch {
+          // 哈希失败不影响打开；下一次保存会再补
+        }
+      }
       activeRef.current = entry.path
       setActivePath(entry.path)
       // 打开笔记一律先进浏览态，不抢焦点、不弹输入法
@@ -1447,6 +1517,11 @@ export default function MobileApp() {
       }
     })().finally(() => startScan())
   }
+
+  // 换笔记 / 关闭笔记时把查找条收掉（组件卸载会顺手清高亮）
+  useEffect(() => {
+    setFindOpen(false)
+  }, [activePath])
 
   // ---- 全文搜索（正文）----
   // 复用桌面端的 core/search.ts：renderedPlainText 把 Markdown 变成「渲染后文字」，
@@ -1912,34 +1987,6 @@ export default function MobileApp() {
     if (!editing) editor.commands.blur()
   }, [editor, editing])
 
-  // 全局搜索跳转的光标落点：等编辑态真的生效（上面 setEditable 跑完）再 focus。
-  // 直接在 rAF 里 focus 会失败——非可编辑的编辑器 focus 不上（实测 activeElement 还是 BODY），
-  // 而且「先设选区再 focus」也不行：一 focus WebView 把光标放回文首，选区/滚动全丢。
-  // 所以顺序是：editing=true → effect 里 setEditable(true) → rAF focus → 设选区 → 再滚一次。
-  useEffect(() => {
-    if (!editor || !editing || !searchJump) return
-    const hit = searchJump
-    setSearchJump(null)
-    window.requestAnimationFrame(() => {
-      if (editor.isDestroyed) return
-      // 先只 focus。TipTap 的 focus 命令在安卓上会立刻 view.dom.focus()，
-      // 浏览器把 DOM 光标放到文首；这时候同一帧里设的选区会被随后的 focus 事件冲掉
-      // （实测：focus+setTextSelection 一起跑，最后光标在文首、滚动回 14px）。
-      editor.commands.focus()
-      window.setTimeout(() => {
-        if (editor.isDestroyed) return
-        if (hit.kind === 'math') {
-          editor.chain().setNodeSelection(hit.from).run()
-        } else {
-          editor.chain().setTextSelection({ from: hit.from, to: hit.to }).run()
-        }
-        // 聚焦/键盘布局之后再滚一次到匹配处；scheduleCaretChecks 保光标不被键盘挡
-        selectFindMatch(editor, hit)
-        scheduleCaretChecks()
-      }, 80)
-    })
-  }, [editor, editing, searchJump])
-
   /**
    * 浏览态下，编辑区里**任意位置**横向滑动也能开抽屉：
    * 从左往右 → 文件目录，从右往左 → 大纲。
@@ -2186,7 +2233,22 @@ export default function MobileApp() {
 
   return (
     <div style={S.page}>
-      <div ref={topBarRef} style={S.topBar} className="mobile-topbar">
+      <div
+        ref={topBarRef}
+        style={{ ...S.topBar, flexDirection: 'column', alignItems: 'stretch' }}
+        className="mobile-topbar"
+      >
+        <div
+          className="mobile-topbar-row"
+          style={{ display: 'flex', alignItems: 'center', width: '100%' }}
+          onClick={(event) => {
+            const target = event.target as HTMLElement | null
+            if (!target || typeof target.closest !== 'function') return
+            // 点标题栏的空白处（没点在按钮上）→ 退出编辑态 / 收起键盘
+            if (target.closest('button, input, select, textarea, a')) return
+            if (editing) setEditing(false)
+          }}
+        >
         {activePath && !welcomeMode ? (
           <button
             style={S.iconBtn}
@@ -2218,6 +2280,16 @@ export default function MobileApp() {
               (activePath.split('/').pop() ?? activePath).replace(/\.(md|markdown)$/i, ''))
             : notebook?.name ?? 'mdynote'}
         </div>
+        {/* 笔记内查找：在大纲左边 */}
+        {activePath && !welcomeMode ? (
+          <button
+            style={S.btnGhost}
+            onClick={() => setFindOpen((open) => !open)}
+            aria-label="查找"
+          >
+            <SearchOutlined />
+          </button>
+        ) : null}
         {/* 手势也能拉出抽屉，但手势不可见，留一个按钮做发现入口 */}
         {activePath && !welcomeMode ? (
           <button
@@ -2249,6 +2321,15 @@ export default function MobileApp() {
           <button style={S.btn} disabled={busy} onClick={openNotebook}>
             {notebook ? '换区' : '打开笔记区'}
           </button>
+        ) : null}
+      
+        </div>
+        {activePath && !welcomeMode && findOpen && editor ? (
+          <MobileFindBar
+            editor={editor}
+            onClose={() => setFindOpen(false)}
+            onNotice={showInfo}
+          />
         ) : null}
       </div>
 
@@ -2333,6 +2414,7 @@ export default function MobileApp() {
               editor={editor!}
               onCommand={runEditorCommand}
               onInsertImage={() => void insertImage()}
+              onDismissEditing={() => setEditing(false)}
             />
           ) : null}
           <SwipeDrawer

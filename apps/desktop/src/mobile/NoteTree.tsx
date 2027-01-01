@@ -16,6 +16,8 @@ export interface Entry {
   title: string
   kind: string
   id: string | null
+  /** Markdown frontmatter 里的 modified；旧笔记可能没有。 */
+  headerModified?: string | null
   /** Rust 扫描返回的毫秒时间戳 */
   created: number
   modified: number

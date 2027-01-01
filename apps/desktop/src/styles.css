@@ -2732,7 +2732,7 @@ body.resizing * {
 /* 老 WebView（Android 10 自带的 Chrome 77）不支持 flex 的 gap，
    移动端顶栏的间距用 margin 兜底。新内核走 gap 那一支，不受影响。 */
 @supports not (gap: 1px) {
-  .mobile-topbar > * + * {
+  .mobile-topbar > .mobile-topbar-row > * + * {
     margin-left: 10px;
   }
 }

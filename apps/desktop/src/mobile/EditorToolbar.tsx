@@ -36,11 +36,18 @@ interface Props {
   /** 进编辑态 + 执行命令的包装（浏览态点工具栏要先切到编辑态）。 */
   onCommand: (run: (editor: Editor) => void) => void
   onInsertImage: () => void
+  /** 点到工具栏的空白处（没点在按钮/输入框上）→ 退出到浏览态。 */
+  onDismissEditing?: () => void
 }
 
 type Palette = { title: string; colors: string[]; apply: (editor: Editor, color: string) => void }
 
-export default function EditorToolbar({ editor, onCommand, onInsertImage }: Props) {
+export default function EditorToolbar({
+  editor,
+  onCommand,
+  onInsertImage,
+  onDismissEditing,
+}: Props) {
   const [, force] = useReducer((x: number) => x + 1, 0)
   const [palette, setPalette] = useState<Palette | null>(null)
   // 段落/字号的小浮层：锚在按钮上方，比原生 select 好看，也不用跳出页面
@@ -129,7 +136,17 @@ export default function EditorToolbar({ editor, onCommand, onInsertImage }: Prop
 
   return (
     <>
-      <div style={BAR} className="mobile-editor-toolbar">
+      <div
+        style={BAR}
+        className="mobile-editor-toolbar"
+        onClick={(event) => {
+          const target = event.target as HTMLElement | null
+          if (!target || typeof target.closest !== 'function') return
+          // 点在按钮/输入框上各管各的；空白处才算「收起编辑」
+          if (target.closest('button, select, input, textarea, a')) return
+          onDismissEditing?.()
+        }}
+      >
         <div style={ROW}>
           <button
             type="button"

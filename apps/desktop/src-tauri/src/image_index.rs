@@ -2,11 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::{
   fs,
   path::{Path, PathBuf},
+  time::{SystemTime, UNIX_EPOCH},
 };
 
 const INDEX_RELATIVE: &str = ".mdynote/sync/images.json";
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ImageReference {
   /// 引用图片的笔记路径（相对笔记区，POSIX）。
   pub note: String,
@@ -14,7 +15,7 @@ pub struct ImageReference {
   pub link: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ImageRecord {
   /// 图片内容 SHA-256；同内容的不同文件名会共享同一个 id。
   pub id: String,
@@ -25,9 +26,12 @@ pub struct ImageRecord {
   pub references: Vec<ImageReference>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ImageIndex {
   pub version: u32,
+  /// images.json 自身的版本时间（Unix 毫秒）；仅在 images 实际变化时推进。
+  #[serde(default)]
+  pub update: u64,
   #[serde(default)]
   pub images: Vec<ImageRecord>,
 }
@@ -36,6 +40,7 @@ impl Default for ImageIndex {
   fn default() -> Self {
     Self {
       version: 1,
+      update: 0,
       images: Vec::new(),
     }
   }
@@ -43,6 +48,18 @@ impl Default for ImageIndex {
 
 fn index_path(root: &Path) -> PathBuf {
   root.join(INDEX_RELATIVE)
+}
+
+fn now_millis() -> u64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|duration| duration.as_millis() as u64)
+    .unwrap_or(0)
+}
+
+/// 仅在 images 内容变化后调用；同一设备内保持严格递增。
+pub fn touch_update(index: &mut ImageIndex) {
+  index.update = now_millis().max(index.update.saturating_add(1));
 }
 
 pub fn load(root: &Path) -> Result<ImageIndex, String> {
@@ -93,16 +110,19 @@ fn find_by_path_mut<'a>(index: &'a mut ImageIndex, path: &str) -> Option<&'a mut
   index.images.iter_mut().find(|image| image.path == path)
 }
 
-fn upsert_reference(references: &mut Vec<ImageReference>, note: &str, link: &str) {
+fn upsert_reference(references: &mut Vec<ImageReference>, note: &str, link: &str) -> bool {
   if let Some(reference) = references.iter_mut().find(|item| item.note == note) {
     if reference.link != link {
       reference.link = link.to_string();
+      return true;
     }
+    false
   } else {
     references.push(ImageReference {
       note: note.to_string(),
       link: link.to_string(),
     });
+    true
   }
 }
 
@@ -115,10 +135,19 @@ pub fn register(
   link: &str,
 ) -> Result<(), String> {
   let mut index = load(root)?;
+  let mut changed = false;
   if let Some(record) = find_by_path_mut(&mut index, workspace_path) {
-    record.id = id.to_string();
-    record.filename = filename.to_string();
-    upsert_reference(&mut record.references, note_path, link);
+    if record.id != id {
+      record.id = id.to_string();
+      changed = true;
+    }
+    if record.filename != filename {
+      record.filename = filename.to_string();
+      changed = true;
+    }
+    if upsert_reference(&mut record.references, note_path, link) {
+      changed = true;
+    }
   } else {
     index.images.push(ImageRecord {
       id: id.to_string(),
@@ -129,7 +158,12 @@ pub fn register(
         link: link.to_string(),
       }],
     });
+    changed = true;
   }
+  if !changed {
+    return Ok(());
+  }
+  touch_update(&mut index);
   save(root, &index)
 }
 
@@ -161,6 +195,7 @@ pub fn sync_references(
     }
   }
   if changed {
+    touch_update(&mut index);
     save(root, &index)?;
   }
   Ok(())
@@ -185,6 +220,7 @@ pub fn apply_rename(
       reference.link = link.clone();
     }
   }
+  touch_update(&mut index);
   save(root, &index)?;
   Ok(true)
 }
@@ -216,6 +252,7 @@ pub fn move_note_references(
     }
   }
   if changed {
+    touch_update(&mut index);
     save(root, &index)?;
   }
   Ok(())
@@ -248,6 +285,19 @@ mod tests {
       "../../.img/2026/x.png",
     )
     .unwrap();
+    let first = load(&root).unwrap();
+    assert!(first.update > 0);
+    register(
+      &root,
+      "a/note.md",
+      ".img/2026/x.png",
+      "x.png",
+      "sha",
+      "../../.img/2026/x.png",
+    )
+    .unwrap();
+    let repeated = load(&root).unwrap();
+    assert_eq!(repeated.update, first.update);
     register(
       &root,
       "b/note.md",
@@ -258,6 +308,7 @@ mod tests {
     )
     .unwrap();
     let index = load(&root).unwrap();
+    assert!(index.update > first.update);
     assert_eq!(index.images.len(), 1);
     assert_eq!(index.images[0].references.len(), 2);
 

@@ -9,9 +9,13 @@ export interface WorkspaceItem {
   kind: ItemKind
   /** 稳定 ID；Markdown 在 frontmatter，文件夹在 .mdynote-id。 */
   id?: string
+  /** Markdown frontmatter 里的 modified；旧笔记可能没有。 */
+  headerModified?: string
   title: string
   created: string
   modified: string
+  /** 笔记内容规范化后的 SHA-256；元数据映射保留它，用于内容版本判断。 */
+  contentHash?: string
   body?: string
 }
 

@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   imageRelativePath,
   normalizeImageIndex,
+  readImageIndexUpdateFromText,
+  touchImageIndexUpdate,
   workspaceImagePath,
 } from './imageIndex'
 
@@ -22,7 +24,7 @@ describe('图片索引路径换算', () => {
   })
 
   it('容错：坏数据 / 缺字段不抛错', () => {
-    expect(normalizeImageIndex(null)).toEqual({ version: 1, images: [] })
+    expect(normalizeImageIndex(null)).toEqual({ version: 1, update: 0, images: [] })
     const index = normalizeImageIndex({
       version: 0,
       images: [
@@ -34,5 +36,18 @@ describe('图片索引路径换算', () => {
     expect(index.version).toBe(1)
     expect(index.images).toHaveLength(1)
     expect(index.images[0].references).toEqual([{ note: 'n.md', link: 'l' }])
+  })
+
+  it('顶层 update 读取与单调递增', () => {
+    expect(normalizeImageIndex({ version: 1, update: 123, images: [] })).toEqual({
+      version: 1,
+      update: 123,
+      images: [],
+    })
+    expect(readImageIndexUpdateFromText(JSON.stringify({ version: 1, update: 123, images: [] }))).toBe(123)
+    expect(readImageIndexUpdateFromText(JSON.stringify({ version: 1, images: [] }))).toBeUndefined()
+    expect(readImageIndexUpdateFromText('{bad')).toBeUndefined()
+    expect(touchImageIndexUpdate({ version: 1, update: 100, images: [] }, 50).update).toBe(101)
+    expect(touchImageIndexUpdate({ version: 1, update: 100, images: [] }, 200).update).toBe(200)
   })
 })

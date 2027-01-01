@@ -6,13 +6,20 @@ use std::{
   path::{Component, Path, PathBuf},
   time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::{Emitter, Manager};
+use tauri::Manager;
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+use tauri::Emitter;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 mod image_index;
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod sync_conflict;
+
 #[cfg(target_os = "windows")]
 mod file_watch;
+#[cfg(target_os = "windows")]
+mod desktop_windows;
 
 #[cfg(target_os = "windows")]
 fn suppress_file_watch() {
@@ -154,6 +161,7 @@ mod android {
             title: name,
             kind: "folder".into(),
             id: read_folder_id(app, &uri),
+            header_modified: None,
             created: 0,
             modified: 0,
           });
@@ -169,6 +177,11 @@ mod android {
           // 8KB 也降到 1KB，frontmatter 通常在头 300 字节内。
           let head = if is_note && is_markdown_name(&name) {
             read_head(app, &uri, 1024)
+          } else {
+            None
+          };
+          let header_modified = if is_note && is_markdown_name(&name) {
+            head.as_deref().and_then(|text| frontmatter_field(text, "modified:"))
           } else {
             None
           };
@@ -192,6 +205,7 @@ mod android {
             title,
             kind: if is_note { "note".into() } else { "file".into() },
             id,
+            header_modified,
             created: 0,
             modified: 0,
           });
@@ -321,20 +335,8 @@ mod android {
 
   pub fn hash(app: &tauri::AppHandle, root_value: &str, rel: &str) -> Result<String, String> {
     let bytes = read_bytes(app, root_value, rel)?;
-    // 与桌面端一致：先统一行尾，避免 CRLF/LF 差异被当成内容冲突
-    let mut normalized = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-      if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
-        index += 1;
-        continue;
-      }
-      normalized.push(bytes[index]);
-      index += 1;
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(&normalized);
-    Ok(format!("{:x}", hasher.finalize()))
+    // 与桌面端一致：统一行尾，且忽略 frontmatter 里的 modified 时间戳
+    Ok(super::normalized_note_hash(&bytes))
   }
 
   pub fn list_workspace_files(
@@ -378,9 +380,14 @@ mod android {
   ) -> NotebookEntry {
     let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
     let is_note = kind == "note";
-    let title = if is_note {
+    let head = if is_note {
       read_note_head(app, root_value, rel)
-        .and_then(|text| frontmatter_field(&text, "title:"))
+    } else {
+      None
+    };
+    let title = if is_note {
+      head.as_deref()
+        .and_then(|text| frontmatter_field(text, "title:"))
         .unwrap_or_else(|| {
           name
             .rsplit_once('.')
@@ -390,16 +397,24 @@ mod android {
     } else {
       name.clone()
     };
+    let id = if is_note {
+      head.as_deref().and_then(|text| frontmatter_field(text, "id:"))
+    } else {
+      None
+    };
+    let header_modified = if is_note {
+      head.as_deref()
+        .and_then(|text| frontmatter_field(text, "modified:"))
+    } else {
+      None
+    };
     NotebookEntry {
       path: rel.to_string(),
       name,
       title,
       kind: kind.to_string(),
-      id: if is_note {
-        read_note_head(app, root_value, rel).and_then(|text| frontmatter_field(&text, "id:"))
-      } else {
-        None
-      },
+      id,
+      header_modified,
       created: 0,
       modified: 0,
     }
@@ -742,6 +757,8 @@ struct NotebookEntry {
   kind: String,
   /// 稳定 ID：Markdown 来自 frontmatter，文件夹来自 .mdynote-id，其他文件为空。
   id: Option<String>,
+  /// Markdown frontmatter 里的 modified（原始字符串）；旧笔记可能没有。
+  header_modified: Option<String>,
   created: u64,
   modified: u64,
 }
@@ -752,6 +769,8 @@ struct NotebookData {
   root: String,
   name: String,
   entries: Vec<NotebookEntry>,
+  #[cfg(any(target_os = "windows", target_os = "linux"))]
+  sync_conflicts: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -882,42 +901,48 @@ fn is_text_file(path: &Path) -> bool {
   is_markdown_file(path) || is_plain_text_file(path)
 }
 
-fn frontmatter_title(path: &Path) -> Option<String> {
-  if !is_note_file(path) {
-    return None;
-  }
-  let text = fs::read_to_string(path).ok()?;
-  let rest = text.strip_prefix("---")?;
-  let end = rest.find("\n---")?;
-  let frontmatter = &rest[..end];
-  for line in frontmatter.lines() {
-    if let Some(value) = line.strip_prefix("title:") {
-      let value = value.trim().trim_matches('"').trim_matches('\'').trim();
-      if !value.is_empty() {
-        return Some(value.to_string());
-      }
-    }
-  }
-  None
+fn frontmatter_value(value: &str) -> Option<String> {
+  let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+  if value.is_empty() { None } else { Some(value.to_string()) }
 }
 
-fn frontmatter_id(path: &Path) -> Option<String> {
+/// 一次读出头部的 title / id / modified；.txt 等没有 YAML 头的笔记返回空。
+fn frontmatter_fields(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
   if !is_markdown_file(path) {
-    return None;
+    return (None, None, None);
   }
-  let text = fs::read_to_string(path).ok()?;
+  let Ok(text) = fs::read_to_string(path) else {
+    return (None, None, None);
+  };
   let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-  let rest = text.strip_prefix("---")?;
-  let end = rest.find("\n---")?;
+  let Some(rest) = text.strip_prefix("---") else {
+    return (None, None, None);
+  };
+  let Some(end) = rest.find("\n---") else {
+    return (None, None, None);
+  };
+  let mut title = None;
+  let mut id = None;
+  let mut modified = None;
   for line in rest[..end].lines() {
-    if let Some(value) = line.strip_prefix("id:") {
-      let value = value.trim().trim_matches('"').trim_matches('\'').trim();
-      if !value.is_empty() {
-        return Some(value.to_string());
+    let line = line.trim_end_matches('\r');
+    if title.is_none() {
+      if let Some(value) = line.strip_prefix("title:") {
+        title = frontmatter_value(value);
+      }
+    }
+    if id.is_none() {
+      if let Some(value) = line.strip_prefix("id:") {
+        id = frontmatter_value(value);
+      }
+    }
+    if modified.is_none() {
+      if let Some(value) = line.strip_prefix("modified:") {
+        modified = frontmatter_value(value);
       }
     }
   }
-  None
+  (title, id, modified)
 }
 
 fn folder_id(path: &Path) -> Option<String> {
@@ -942,9 +967,14 @@ fn entry_for(path: &Path, root: &Path, kind: &str) -> NotebookEntry {
     .and_then(|value| value.to_str())
     .unwrap_or_default()
     .to_ascii_lowercase();
+  let (frontmatter_title, frontmatter_id, header_modified) = if kind == "note" {
+    frontmatter_fields(path)
+  } else {
+    (None, None, None)
+  };
   let title = if kind == "note" {
     if extension == "md" || extension == "markdown" {
-      frontmatter_title(path).unwrap_or_else(|| {
+      frontmatter_title.unwrap_or_else(|| {
         path
           .file_stem()
           .and_then(|value| value.to_str())
@@ -969,7 +999,7 @@ fn entry_for(path: &Path, root: &Path, kind: &str) -> NotebookEntry {
   let id = if kind == "folder" {
     folder_id(path)
   } else if kind == "note" {
-    frontmatter_id(path)
+    frontmatter_id
   } else {
     None
   };
@@ -984,12 +1014,18 @@ fn entry_for(path: &Path, root: &Path, kind: &str) -> NotebookEntry {
     title,
     kind: kind.to_string(),
     id,
+    header_modified: if kind == "note" { header_modified } else { None },
     created,
     modified,
   }
 }
 
-fn walk(root: &Path, current: &Path, entries: &mut Vec<NotebookEntry>) -> Result<(), String> {
+fn walk(
+  root: &Path,
+  current: &Path,
+  entries: &mut Vec<NotebookEntry>,
+  conflicts: &mut Vec<String>,
+) -> Result<(), String> {
   let directory = fs::read_dir(current).map_err(|error| format!("读取目录失败：{error}"))?;
   for item in directory {
     let item = item.map_err(|error| format!("读取目录项失败：{error}"))?;
@@ -1002,8 +1038,12 @@ fn walk(root: &Path, current: &Path, entries: &mut Vec<NotebookEntry>) -> Result
     }
     if path.is_dir() {
       entries.push(entry_for(&path, root, "folder"));
-      walk(root, &path, entries)?;
+      walk(root, &path, entries, conflicts)?;
     } else if path.is_file() {
+      #[cfg(any(target_os = "windows", target_os = "linux"))]
+      if sync_conflict::collect(root, &path, conflicts) {
+        continue;
+      }
       let kind = if is_note_file(&path) { "note" } else { "file" };
       entries.push(entry_for(&path, root, kind));
     }
@@ -1066,7 +1106,13 @@ fn notebook_data(root: &Path) -> Result<NotebookData, String> {
   let root = fs::canonicalize(root).map_err(|error| format!("笔记区不可访问：{error}"))?;
   migrate_notebook_dir(&root)?;
   let mut entries = Vec::new();
-  walk(&root, &root, &mut entries)?;
+  let mut sync_conflicts = Vec::new();
+  walk(&root, &root, &mut entries, &mut sync_conflicts)?;
+  #[cfg(any(target_os = "windows", target_os = "linux"))]
+  {
+    sync_conflict::collect_metadata(&root, &mut sync_conflicts)?;
+    sync_conflicts.sort_unstable();
+  }
   let name = root
     .file_name()
     .and_then(|value| value.to_str())
@@ -1076,6 +1122,8 @@ fn notebook_data(root: &Path) -> Result<NotebookData, String> {
     root: root.to_string_lossy().to_string(),
     name,
     entries,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    sync_conflicts,
   })
 }
 
@@ -1751,15 +1799,39 @@ fn read_markdown_file(app: tauri::AppHandle, path: String) -> Result<String, Str
   Ok(content)
 }
 
+// 不用 mtime 推断内容相同。长度不同直接写，长度相同再比较，空文件不存在时仍创建。
+fn write_if_changed(path: &Path, content: &str, json: bool) -> std::io::Result<bool> {
+  #[cfg(target_os = "windows")]
+  if json || fs::metadata(path).is_ok_and(|m| m.len() == content.len() as u64) {
+    if let Ok(bytes) = fs::read(path) {
+      if bytes == content.as_bytes() {
+        return Ok(false);
+      }
+      if json {
+        if let (Ok(previous), Ok(next)) = (
+          serde_json::from_slice::<serde_json::Value>(&bytes),
+          serde_json::from_str::<serde_json::Value>(content),
+        ) {
+          if previous == next { return Ok(false); }
+        }
+      }
+    }
+  }
+  #[cfg(not(target_os = "windows"))]
+  let _ = json;
+  fs::write(path, content)?;
+  Ok(true)
+}
+
 #[tauri::command]
 fn write_markdown_file(path: String, content: String) -> Result<(), String> {
-  suppress_file_watch();
   let target = PathBuf::from(&path);
   if !is_text_file(&target) {
     return Err("不支持此格式：只能保存 Markdown 或纯文本文件".into());
   }
   // 文件被外部删除后，手动保存允许在原路径重建（自动保存由前端拦截，不会走到这里）。
-  fs::write(&target, content).map_err(|error| format!("保存文件失败：{error}"))
+  // 外部文件可能被另一窗口同时打开，不能全局抑制笔记区或另一窗口的通知。
+  write_if_changed(&target, &content, false).map(|_| ()).map_err(|error| format!("保存文件失败：{error}"))
 }
 
 
@@ -1788,6 +1860,8 @@ fn markdown_paths_from_args(args: &[String], cwd: Option<&Path>) -> Vec<String> 
     if !canonical.is_file() {
       continue;
     }
+    #[cfg(target_os = "windows")]
+    let canonical = explorer_path(&canonical);
     let text = canonical.to_string_lossy().to_string();
     if !paths.contains(&text) {
       paths.push(text);
@@ -1810,7 +1884,14 @@ fn queue_pending_open_files(paths: Vec<String>) {
 }
 
 #[tauri::command]
-fn take_pending_open_files() -> Vec<String> {
+fn take_pending_open_files(window: tauri::WebviewWindow) -> Vec<String> {
+  drain_open_files(window.label())
+}
+
+fn drain_open_files(label: &str) -> Vec<String> {
+  if cfg!(target_os = "windows") && label != "files" {
+    return Vec::new();
+  }
   PENDING_OPEN_FILES
     .lock()
     .map(|mut pending| std::mem::take(&mut *pending))
@@ -1837,42 +1918,32 @@ fn create_notebook(
 }
 
 #[tauri::command]
-fn start_notebook_watch(app: tauri::AppHandle, root: String) -> Result<(), String> {
+fn start_notebook_watch(window: tauri::WebviewWindow, root: String) -> Result<(), String> {
   #[cfg(target_os = "windows")]
-  {
-    // root 为空表示当前没有打开笔记区，只监听外部打开的文件目录。
-    let root = if root.trim().is_empty() {
-      None
-    } else {
-      Some(PathBuf::from(root))
-    };
-    file_watch::start(app, root)
+  if window.label() == desktop_windows::MAIN {
+    return file_watch::start(window.app_handle().clone(), root);
   }
-  #[cfg(not(target_os = "windows"))]
-  {
-    let _ = (app, root);
-    Ok(())
-  }
+  let _ = (window, root);
+  Ok(())
 }
 
 #[tauri::command]
-fn stop_notebook_watch() {
+fn stop_notebook_watch(window: tauri::WebviewWindow) {
   #[cfg(target_os = "windows")]
-  {
+  if window.label() == desktop_windows::MAIN {
     file_watch::stop();
   }
+  let _ = window;
 }
 
-/// 更新要监听的外部文件（独立标签页）；内容变化会通过 external-fs-changed 通知前端。
+/// 更新调用窗口要监听的外部文件，保留另一窗口的订阅。
 #[tauri::command]
-fn set_external_watch_files(paths: Vec<String>) -> Result<(), String> {
+fn set_external_watch_files(window: tauri::WebviewWindow, paths: Vec<String>) -> Result<(), String> {
   #[cfg(target_os = "windows")]
-  {
-    file_watch::set_external_files(paths)
-  }
+  return file_watch::set_external_files(window.app_handle(), window.label(), paths);
   #[cfg(not(target_os = "windows"))]
   {
-    let _ = paths;
+    let _ = (window, paths);
     Ok(())
   }
 }
@@ -2317,10 +2388,14 @@ fn repair_broken_image_links(root: String) -> Result<u32, String> {
     }
   }
 
+  let before_images = index.images.clone();
   for record in &mut index.images {
     record.references = references_by_path.remove(&record.path).unwrap_or_default();
   }
-  image_index::save(&root_path, &index)?;
+  if index.images != before_images {
+    image_index::touch_update(&mut index);
+    image_index::save(&root_path, &index)?;
+  }
   Ok(rewritten)
 }
 
@@ -2368,7 +2443,8 @@ fn write_workspace_file(
   if !canonical_parent.starts_with(&root_path) {
     return Err("路径不在当前笔记区内".into());
   }
-  fs::write(&target, content).map_err(|error| format!("写入失败：{error}"))
+  let json = matches!(path.as_str(), ".mdynote/local/ui-state.json" | ".mdynote/local/settings.json");
+  write_if_changed(&target, &content, json).map(|_| ()).map_err(|error| format!("写入失败：{error}"))
   }
 }
 
@@ -2424,9 +2500,9 @@ fn read_note(app: tauri::AppHandle, root: String, path: String) -> Result<String
   }
 }
 
-fn write_note_in(root: &str, path: &str, content: &str) -> Result<(), String> {
-    let absolute = safe_join(&root, &path)?;
-    fs::write(absolute, content).map_err(|error| format!("保存失败：{error}"))
+fn write_note_in(root: &str, path: &str, content: &str) -> Result<bool, String> {
+  let absolute = safe_join(root, path)?;
+  write_if_changed(&absolute, content, false).map_err(|error| format!("保存失败：{error}"))
 }
 
 #[tauri::command]
@@ -2435,10 +2511,10 @@ fn write_note(
   root: String,
   path: String,
   content: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
   #[cfg(target_os = "android")]
   {
-    return android::write_text(&app, &root, &path, &content);
+    return android::write_text(&app, &root, &path, &content).map(|_| true);
   }
   #[cfg(not(target_os = "android"))]
   {
@@ -2602,6 +2678,10 @@ fn collect_note_files(current: &Path, result: &mut Vec<PathBuf>) -> Result<(), S
     if path.is_dir() {
       collect_note_files(&path, result)?;
     } else if path.is_file() {
+      #[cfg(any(target_os = "windows", target_os = "linux"))]
+      if path.file_name().and_then(|n| n.to_str()).and_then(sync_conflict::original_path).is_some() {
+        continue;
+      }
       result.push(path);
     }
   }
@@ -2823,34 +2903,38 @@ fn move_entry(
     move_entry_in(&root, &path, &target_folder)
   }
 }
-/// 启动页完成使命：按上次记忆的尺寸设置主窗口，再显示并聚焦。
+/// 恢复调用窗口自己的位置和尺寸，再显示并聚焦。
 #[tauri::command]
 fn reveal_main(
-  app: tauri::AppHandle,
+  window: tauri::WebviewWindow,
   width: Option<f64>,
   height: Option<f64>,
   x: Option<f64>,
   y: Option<f64>,
 ) -> Result<(), String> {
-  if let Some(main) = app.get_webview_window("main") {
-    if let (Some(width), Some(height)) = (width, height) {
-      // 小于窗口最小尺寸的值忽略，避免旧数据把窗口撑坏。
-      if width >= 900.0 && height >= 600.0 {
-        let _ = main.set_size(tauri::Size::Logical(tauri::LogicalSize::new(width, height)));
-      }
+  if let (Some(width), Some(height)) = (width, height) {
+    if width >= 900.0 && height >= 600.0 {
+      let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(width, height)));
     }
-    if let (Some(x), Some(y)) = (x, y) {
-      let _ = main.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
-    }
-    main.show().map_err(|error| error.to_string())?;
-    let _ = main.set_focus();
   }
+  if let (Some(x), Some(y)) = (x, y) {
+    let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
+  }
+  window.show().map_err(|error| error.to_string())?;
+  let _ = window.set_focus();
   Ok(())
 }
 
 #[tauri::command]
-fn exit_app(app: tauri::AppHandle) {
-  app.exit(0);
+fn exit_app(window: tauri::WebviewWindow) -> Result<(), String> {
+  // 前端已在 CloseRequested 中完成保存，不重复触发拦截；最后一个窗口销毁时 Tauri 自动退出。
+  #[cfg(target_os = "windows")]
+  return window.destroy().map_err(|e| e.to_string());
+  #[cfg(not(target_os = "windows"))]
+  {
+    window.app_handle().exit(0);
+    Ok(())
+  }
 }
 
 /// 笔记区根的持久化。
@@ -2918,11 +3002,10 @@ fn note_modified(app: tauri::AppHandle, root: String, path: String) -> Result<u6
   }
 }
 
-/// 笔记文件内容的 SHA-256（十六进制）。保存前用它判断内容是否真的被外部改过。
-fn note_hash_at(path: &Path) -> Result<String, String> {
+/// 笔记内容规范化后的 SHA-256：统一行尾，并忽略 frontmatter 顶层 modified。
+/// modified 只是版本时间，不应该反过来改变内容 hash（否则每次推进时间都会再次判为内容变化）。
+fn normalized_note_hash(bytes: &[u8]) -> String {
   use sha2::{Digest, Sha256};
-  let bytes = fs::read(path).map_err(|error| format!("读取文件失败：{error}"))?;
-  // 统一行尾再哈希：只有换行符不同（CRLF ↔ LF）不算内容冲突
   let mut normalized = Vec::with_capacity(bytes.len());
   let mut index = 0;
   while index < bytes.len() {
@@ -2933,9 +3016,55 @@ fn note_hash_at(path: &Path) -> Result<String, String> {
     normalized.push(bytes[index]);
     index += 1;
   }
+  let content = strip_frontmatter_modified(&normalized);
   let mut hasher = Sha256::new();
-  hasher.update(&normalized);
-  Ok(format!("{:x}", hasher.finalize()))
+  hasher.update(&content);
+  format!("{:x}", hasher.finalize())
+}
+
+fn trim_ascii_end(mut bytes: &[u8]) -> &[u8] {
+  while matches!(bytes.last(), Some(b' ' | b'\t' | b'\r')) {
+    bytes = &bytes[..bytes.len() - 1];
+  }
+  bytes
+}
+
+/// 只在开头 YAML frontmatter 内去掉顶层 modified 行；未闭合的 frontmatter 原样参与 hash。
+fn strip_frontmatter_modified(bytes: &[u8]) -> Vec<u8> {
+  let bom_len = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+  let content = &bytes[bom_len..];
+  if !content.starts_with(b"---\n") {
+    return bytes.to_vec();
+  }
+  let mut out = Vec::with_capacity(bytes.len());
+  out.extend_from_slice(&bytes[..bom_len]);
+  out.extend_from_slice(b"---\n");
+  let mut position = 4;
+  while position < content.len() {
+    let newline = content[position..].iter().position(|byte| *byte == b'\n');
+    let end = newline.map(|offset| position + offset + 1).unwrap_or(content.len());
+    let line = &content[position..end];
+    let without_newline = line.strip_suffix(b"\n").unwrap_or(line);
+    if trim_ascii_end(without_newline) == b"---" {
+      out.extend_from_slice(line);
+      out.extend_from_slice(&content[end..]);
+      return out;
+    }
+    let modified = without_newline.starts_with(b"modified:")
+      || without_newline.starts_with(b"\"modified\":")
+      || without_newline.starts_with(b"'modified':");
+    if !modified {
+      out.extend_from_slice(line);
+    }
+    position = end;
+  }
+  bytes.to_vec()
+}
+
+/// 笔记文件内容的 SHA-256（十六进制）。保存前用它判断内容是否真的被外部改过。
+fn note_hash_at(path: &Path) -> Result<String, String> {
+  let bytes = fs::read(path).map_err(|error| format!("读取文件失败：{error}"))?;
+  Ok(normalized_note_hash(&bytes))
 }
 
 #[tauri::command]
@@ -2950,6 +3079,12 @@ fn note_hash(app: tauri::AppHandle, root: String, path: String) -> Result<String
     let absolute = safe_join(&root, &path)?;
     note_hash_at(&absolute)
   }
+}
+
+/// 保存前对将写入的内容算规范化哈希，不必再多读一次磁盘。
+#[tauri::command]
+fn note_hash_text(content: String) -> String {
+  normalized_note_hash(content.as_bytes())
 }
 
 /// 用系统默认浏览器打开外部链接。只接受 http/https，避免把任意字符串交给系统。
@@ -3111,7 +3246,24 @@ pub fn run() {
   migrate_app_data_dir();
   #[allow(unused_mut)]
   let mut builder = tauri::Builder::default();
-  #[cfg(not(target_os = "android"))]
+  #[cfg(target_os = "windows")]
+  {
+    builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+      // 单实例插件在 Windows 消息回调内执行；必须先返回，不能在此同步创建 WebView2。
+      let app = app.clone();
+      tauri::async_runtime::spawn_blocking(move || {
+        let paths = markdown_paths_from_args(&args, Some(Path::new(&cwd)));
+        if let Err(error) = desktop_windows::activate(&app, paths) {
+          log::error!("唤起窗口失败：{error}");
+        }
+      });
+    })).on_window_event(|window, event| {
+      if matches!(event, tauri::WindowEvent::Destroyed) {
+        file_watch::closed(window.app_handle(), window.label());
+      }
+    });
+  }
+  #[cfg(not(any(target_os = "android", target_os = "windows")))]
   {
     builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
       let paths = markdown_paths_from_args(&args, Some(Path::new(&cwd)));
@@ -3142,6 +3294,16 @@ pub fn run() {
       });
   }
 
+  let context = tauri::generate_context!();
+  // 只在 Windows 将 main 作为模板，避免带文件冷启动时 Tauri 在 setup 前自动建主窗口。
+  #[cfg(target_os = "windows")]
+  let context = {
+    let mut context = context;
+    for config in &mut context.config_mut().app.windows {
+      config.create = false;
+    }
+    context
+  };
   builder
     .setup(|app| {
       #[cfg(not(target_os = "android"))]
@@ -3149,6 +3311,9 @@ pub fn run() {
         let current_dir = std::env::current_dir().ok();
         let args: Vec<String> = std::env::args().skip(1).collect();
         let paths = markdown_paths_from_args(&args, current_dir.as_deref());
+        #[cfg(target_os = "windows")]
+        desktop_windows::activate(app.handle(), paths).map_err(std::io::Error::other)?;
+        #[cfg(not(target_os = "windows"))]
         if !paths.is_empty() {
           queue_pending_open_files(paths);
           let _ = app.emit("open-file-request", ());
@@ -3168,10 +3333,18 @@ pub fn run() {
       open_notebook,
       open_text_file,
       take_pending_open_files,
+      #[cfg(target_os = "windows")]
+      desktop_windows::open_notebook_window,
       read_markdown_file,
       write_markdown_file,
       create_notebook,
       scan_notebook,
+      #[cfg(any(target_os = "windows", target_os = "linux"))]
+      sync_conflict::read_sync_conflict,
+      #[cfg(any(target_os = "windows", target_os = "linux"))]
+      sync_conflict::sync_conflict_source_exists,
+      #[cfg(any(target_os = "windows", target_os = "linux"))]
+      sync_conflict::resolve_sync_conflict,
       start_notebook_watch,
       stop_notebook_watch,
       set_external_watch_files,
@@ -3203,11 +3376,12 @@ pub fn run() {
       open_external_url,
       note_modified,
       note_hash,
+      note_hash_text,
       save_notebook_root,
       load_notebook_root,
       list_workspace_files
     ])
-    .run(tauri::generate_context!())
+    .run(context)
     .expect("error while building tauri application");
 }
 
@@ -3246,16 +3420,17 @@ mod tests {
     fs::write(&markdown, "# note").unwrap();
     fs::write(&other, "plain").unwrap();
     let args = vec![
+      "笔记.md".to_string(),
       markdown.to_string_lossy().to_string(),
       other.to_string_lossy().to_string(),
       "--flag".to_string(),
     ];
     let paths = markdown_paths_from_args(&args, Some(&root));
     assert_eq!(paths.len(), 1);
-    assert_eq!(
-      paths[0],
-      fs::canonicalize(&markdown).unwrap().to_string_lossy().to_string()
-    );
+    assert!(Path::new(&paths[0]).is_absolute());
+    assert_eq!(fs::canonicalize(&paths[0]).unwrap(), fs::canonicalize(&markdown).unwrap());
+    #[cfg(target_os = "windows")]
+    assert!(!paths[0].starts_with(r"\\?\"));
     fs::remove_dir_all(root).unwrap();
   }
 
@@ -3315,12 +3490,41 @@ mod tests {
   }
 
   #[test]
+  fn hashes_text_with_normalized_line_endings() {
+    let lf = note_hash_text("内容一\n第二行\n".into());
+    let crlf = note_hash_text("内容一\r\n第二行\r\n".into());
+    assert_eq!(lf, crlf);
+    assert_eq!(lf.len(), 64);
+    assert_ne!(lf, note_hash_text("内容一\n第二行".into()));
+  }
+
+  #[test]
+  fn ignores_frontmatter_modified_in_note_hash() {
+    let without = note_hash_text("---\ntitle: x\nid: a\n---\n\n正文\n".into());
+    let with = note_hash_text(
+      "---\ntitle: x\nmodified: 2026-12-25T13:27:43+08:00\nid: a\n---\n\n正文\n".into(),
+    );
+    assert_eq!(without, with);
+    assert_ne!(
+      with,
+      note_hash_text(
+        "---\ntitle: x\nmodified: 2026-12-25T13:27:43+08:00\nid: a\n---\n\n正文2\n".into()
+      )
+    );
+    // body 里的同名行不是 frontmatter 字段，必须照常参与 hash。
+    assert_ne!(
+      note_hash_text("正文\nmodified: 一\n".into()),
+      note_hash_text("正文\nmodified: 二\n".into())
+    );
+  }
+
+  #[test]
   fn scans_notes_and_writes_files() {
     let root = temp_dir();
     let note = root.join("第一篇.md");
     fs::write(
       &note,
-      "---\ntitle: 颜色与字号\nid: note-1\n---\n\n正文",
+      "---\ntitle: 颜色与字号\nid: note-1\nmodified: 2026-12-25T13:27:43+08:00\n---\n\n正文",
     )
     .unwrap();
     fs::create_dir_all(root.join("随笔")).unwrap();
@@ -3348,6 +3552,10 @@ mod tests {
       .find(|entry| entry.kind == "note")
       .unwrap();
     assert_eq!(entry.title, "颜色与字号");
+    assert_eq!(
+      entry.header_modified.as_deref(),
+      Some("2026-12-25T13:27:43+08:00")
+    );
 
     fs::write(root.join("资料.json"), "{\"a\":1}").unwrap();
     let data = notebook_data(&root).unwrap();
@@ -3557,6 +3765,28 @@ mod tests {
     assert!(!is_markdown_file(Path::new("note.txt")));
     assert!(!is_markdown_file(Path::new("note.mdx")));
     assert!(!is_markdown_file(Path::new("note")));
+  }
+
+  #[cfg(target_os = "windows")]
+  #[test]
+  fn unchanged_saves_preserve_file_times() {
+    let root = temp_dir();
+    let path = root.join("test.md");
+    let dir = root.to_str().unwrap();
+    assert!(write_note_in(dir, "test.md", "").unwrap());
+    assert!(write_note_in(dir, "test.md", "abc").unwrap());
+    let stamp = UNIX_EPOCH + std::time::Duration::from_secs(1700000000);
+    fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+    assert!(!write_note_in(dir, "test.md", "abc").unwrap());
+    write_markdown_file(path.to_string_lossy().into_owned(), "abc".into()).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+    assert!(write_note_in(dir, "test.md", "xyz").unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "xyz");
+    let ui = root.join("state.json");
+    fs::write(&ui, r#"{"a":1,"b":2}"#).unwrap();
+    assert!(!write_if_changed(&ui, r#"{ "b":2, "a":1 }"#, true).unwrap());
+    assert!(write_if_changed(&ui, r#"{"a":2,"b":2}"#, true).unwrap());
+    fs::remove_dir_all(root).unwrap();
   }
 
   #[test]

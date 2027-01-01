@@ -6,13 +6,14 @@
  * 把逻辑复刻成 TS：路径换算、索引读写全部复用 `core/imageIndex.ts`。
  * 旧→新路径由 `core/pathMoves.ts` 的 `computeStablePathMoves`（按稳定 ID）算出。
  */
-import type { NotebookMeta } from './meta'
+import { updateMetaIfChanged, type NotebookMeta } from './meta'
 import { readNote, writeNote } from './notebook'
 import {
   imageRelativePath,
   loadImageIndex,
   remapImageNotePaths,
   saveImageIndex,
+  touchImageIndexUpdate,
   workspaceImagePath,
 } from './imageIndex'
 
@@ -128,11 +129,12 @@ export function remapMetaNotePaths(meta: NotebookMeta, moves: Array<[string, str
     }
     return path
   }
-  return {
+  return updateMetaIfChanged(meta, {
     version: 1,
+    update: meta.update,
     folders: meta.folders.map((entry) => ({ ...entry, path: remap(entry.path) })),
     notes: meta.notes.map((entry) => ({ ...entry, path: remap(entry.path) })),
-  }
+  })
 }
 
 export interface LinkRepair {
@@ -218,7 +220,7 @@ export async function repairMismatchedImageLinks(
   }
   if (indexChanged) {
     try {
-      await saveImageIndex(root, index)
+      await saveImageIndex(root, touchImageIndexUpdate(index))
     } catch {
       /* ignore */
     }

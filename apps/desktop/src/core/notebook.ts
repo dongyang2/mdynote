@@ -6,6 +6,8 @@ export interface NotebookEntry {
   title: string
   kind: 'folder' | 'note' | 'file'
   id?: string | null
+  /** Markdown frontmatter 里的 modified；旧笔记可能没有。 */
+  headerModified?: string | null
   created: number
   modified: number
 }
@@ -14,6 +16,8 @@ export interface NotebookData {
   root: string
   name: string
   entries: NotebookEntry[]
+  /** 单独收集，避免把同步副本当成普通笔记分配 ID。 */
+  syncConflicts?: string[]
 }
 
 export function isTauriRuntime(): boolean {
@@ -50,8 +54,13 @@ export async function readNoteHash(root: string, path: string): Promise<string> 
   return invoke<string>('note_hash', { root, path })
 }
 
-export async function writeNote(root: string, path: string, content: string): Promise<void> {
-  await invoke('write_note', { root, path, content })
+/** 将写入内容按行尾归一化后算 SHA-256；用于判断内容版本是否真的变化。 */
+export async function hashNoteText(content: string): Promise<string> {
+  return invoke<string>('note_hash_text', { content })
+}
+
+export async function writeNote(root: string, path: string, content: string): Promise<boolean> {
+  return invoke<boolean>('write_note', { root, path, content })
 }
 
 export async function createNoteFile(

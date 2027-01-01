@@ -28,5 +28,9 @@ function tryReveal() {
 }
 
 if (typeof window !== 'undefined') {
+  if (new URLSearchParams(window.location.search).get('files') === '1') {
+    const hint = document.querySelector('.boot-fallback-hint')
+    if (hint) hint.textContent = '正在打开文件…'
+  }
   window.setTimeout(tryReveal, 0)
 }

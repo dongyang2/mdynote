@@ -1,3 +1,5 @@
+import { desktopRole } from './desktopWindow'
+
 export interface WindowSize {
   width: number
   height: number
@@ -7,6 +9,9 @@ export interface WindowSize {
 }
 
 export const WINDOW_SIZE_KEY = 'mdynote.windowSize.v1'
+function sizeKey() {
+  return desktopRole() === 'files' ? 'mdynote.filesWindowSize.v1' : WINDOW_SIZE_KEY
+}
 export const MIN_WINDOW_WIDTH = 900
 export const MIN_WINDOW_HEIGHT = 600
 
@@ -54,7 +59,7 @@ function screenLimit(): { maxWidth: number; maxHeight: number } {
 
 export function loadWindowSize(): WindowSize | null {
   try {
-    const raw = window.localStorage.getItem(WINDOW_SIZE_KEY)
+    const raw = window.localStorage.getItem(sizeKey())
     if (!raw) return null
     const parsed = JSON.parse(raw) as {
       width?: unknown
@@ -89,7 +94,7 @@ export function saveWindowSize(size: WindowSize): WindowSize | null {
   const position = normalizeWindowPosition(size.x, size.y)
   const value = position ? { ...normalized, ...position } : normalized
   try {
-    window.localStorage.setItem(WINDOW_SIZE_KEY, JSON.stringify(value))
+    window.localStorage.setItem(sizeKey(), JSON.stringify(value))
   } catch {
     // 隐私模式/存储不可用时忽略，下次仍用默认尺寸。
   }

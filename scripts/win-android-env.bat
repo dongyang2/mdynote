@@ -11,4 +11,8 @@ rem and UTF-8 comments break the script.
 set "JAVA_HOME=E:\Env\android\Android Studio\jbr"
 set "ANDROID_HOME=E:\Env\android\SDK"
 set "NDK_HOME=E:\Env\android\SDK\ndk\30.0.16248370"
+rem Android user home (.android) and Gradle cache were moved to E: to free space on C:.
+set "ANDROID_USER_HOME=E:\Env\android\.android"
+set "ANDROID_AVD_HOME=E:\Env\android\.android\avd"
+set "GRADLE_USER_HOME=E:\Env\android\.gradle"
 set "PATH=C:\Program Files\nodejs;C:\Users\Desk-5600G\.cargo\bin;%JAVA_HOME%\bin;%ANDROID_HOME%\platform-tools;%PATH%"
